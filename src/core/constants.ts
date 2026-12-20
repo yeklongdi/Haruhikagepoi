@@ -119,6 +119,7 @@ export const SLIDER_IDS: readonly SliderId[] = [...MEMBER_IDS, 'team'];
 
 export const TEAM_COLOR = '#C84B70';
 export const MV_URL = withBase('media/haruhikage-mv.mp4');
+export const MV_POSTER_URL = withBase('media/mv-poster.jpg');
 export const TEAM_SAKURA_URL = withBase('assets/team-sakura.svg');
 export const SIGNALSMITH_VENDOR_URL = withBase('vendor/SignalsmithStretch.mjs');
 

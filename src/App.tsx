@@ -263,11 +263,14 @@ export const App: React.FC = () => {
       setCurrentTime(t);
       mvStageRef.current?.syncToAudioTime(t, false, true);
     } else {
+      // 在用户点击同步上下文内立刻解锁 MV 视频流（兼容 iOS WebKit）
+      mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay();
     }
   }, [ensureLoadedAndPlay]);
 
   const handleRetryLoad = useCallback(() => {
+    mvStageRef.current?.unlockFromGesture();
     void ensureLoadedAndPlay();
   }, [ensureLoadedAndPlay]);
 
@@ -301,6 +304,7 @@ export const App: React.FC = () => {
     if (!engine) return;
 
     if (engine.getLoadStatus() !== 'ready') {
+      mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay(started.startAudioTime);
       return;
     }
@@ -309,6 +313,7 @@ export const App: React.FC = () => {
       engine.seek(started.startAudioTime);
       mvStageRef.current?.syncToAudioTime(started.startAudioTime, true, true);
     } else {
+      mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay(started.startAudioTime);
     }
     setCurrentTime(started.startAudioTime);

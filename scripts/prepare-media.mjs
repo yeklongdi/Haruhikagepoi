@@ -43,13 +43,25 @@ if (!fs.existsSync(mvSrc)) {
 
 const force = process.argv.includes('--force');
 if (force || !fs.existsSync(mvDst) || fs.statSync(mvDst).size < 1_000_000) {
-  console.log(`[去音轨无损重封装] ${mvSrc} -> ${mvDst}`);
+  console.log(`[转码为全平台秒跳 720p 无音轨 MV] ${mvSrc} -> ${mvDst}`);
   execFileSync(
     'ffmpeg',
     [
       '-y',
       '-i', mvSrc,
-      '-c:v', 'copy',
+      '-vf', 'scale=1280:-2',
+      '-c:v', 'libx264',
+      '-preset', 'fast',
+      '-profile:v', 'main',
+      '-level:v', '4.0',
+      '-pix_fmt', 'yuv420p',
+      '-crf', '26',
+      '-maxrate', '1000k',
+      '-bufsize', '2000k',
+      '-g', '60',
+      '-keyint_min', '60',
+      '-sc_threshold', '0',
+      '-bf', '2',
       '-an',
       '-movflags', '+faststart',
       mvDst,
@@ -60,4 +72,29 @@ if (force || !fs.existsSync(mvDst) || fs.statSync(mvDst).size < 1_000_000) {
   console.log(`[完成] haruhikage-mv.mp4 (${outStat.size} bytes)`);
 } else {
   console.log(`[跳过] haruhikage-mv.mp4 已存在 (${fs.statSync(mvDst).size} bytes)`);
+}
+
+// 导出轻量化 MV 首帧占位图（避开 0~1s 片头黑场，防止 iOS/弱网加载前显示一整块黑底）
+const posterDst = path.join(outDir, 'mv-poster.jpg');
+const posterTimeArg = process.env.MV_POSTER_TIME ?? '2.0';
+if (force || !fs.existsSync(posterDst) || fs.statSync(posterDst).size < 10_000) {
+  console.log(`[导出封面] ${mvSrc} @ ${posterTimeArg}s -> ${posterDst}`);
+  execFileSync(
+    'ffmpeg',
+    [
+      '-y',
+      '-ss', posterTimeArg,
+      '-i', mvSrc,
+      '-frames:v', '1',
+      '-update', '1',
+      '-vf', 'scale=960:-2',
+      '-q:v', '4',
+      posterDst,
+    ],
+    { stdio: 'inherit' },
+  );
+  const pStat = fs.statSync(posterDst);
+  console.log(`[完成] mv-poster.jpg (${pStat.size} bytes)`);
+} else {
+  console.log(`[跳过] mv-poster.jpg 已存在 (${fs.statSync(posterDst).size} bytes)`);
 }

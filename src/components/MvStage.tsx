@@ -1,8 +1,10 @@
 import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
-import { DEFAULT_MV_DURATION, MV_URL } from '../core/constants';
+import { DEFAULT_MV_DURATION, MV_POSTER_URL, MV_URL } from '../core/constants';
 import { audioToMvTime } from '../core/pitchMath';
 
 export interface MvStageHandle {
+  /** 必须在用户点击同步上下文内调用，打破 iOS WebKit 忽略 preload 与异步拦截 play() 的限制 */
+  unlockFromGesture(): void;
   /** 根据当前五轨真实听到的音频时间同步 MV 画面 */
   syncToAudioTime(audioTime: number, isPlaying: boolean, forceSeek?: boolean): void;
   getCurrentMvTime(): number;
@@ -22,6 +24,7 @@ interface MvStageProps {
  * - 16:9 原画等比居中完整显示，上下中日文歌词 100% 不裁切
  * - 底层低分辨率 canvas 镜像绘制同一视频帧并柔和模糊填充两侧留白
  * - <video> 物理无音轨 + muted + volume=0 多重静音保险
+ * - 兼容 iOS Safari / Chrome (WebKit)：点击同步解锁、移除 readyState>=2 播放死锁、seeking 保护与首帧 poster
  * - 尾段视频先结束约 1.50 秒时保留最后可见帧，等待五轨尾音结束
  */
 export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
@@ -32,7 +35,21 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
     const holdLastFrameRef = useRef<boolean>(false);
     const lastSeekAtRef = useRef<number>(0);
 
-    // 柔和模糊背景实时绘制当前视频帧
+    const wantsPlayingRef = useRef<boolean>(false);
+    const playPendingRef = useRef<boolean>(false);
+    const pendingSeekRef = useRef<number | null>(null);
+
+    const ensureMutedInline = (video: HTMLVideoElement) => {
+      if (!video.muted || video.volume !== 0 || !video.defaultMuted) {
+        video.muted = true;
+        video.defaultMuted = true;
+        video.volume = 0;
+      }
+      if (!video.playsInline) {
+        video.playsInline = true;
+      }
+    };
+
     const drawBlurredBackdrop = () => {
       const video = videoRef.current;
       const canvas = bgCanvasRef.current;
@@ -46,24 +63,78 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
       }
     };
 
+    const requestPlay = (video: HTMLVideoElement, pauseIfCancelled: boolean) => {
+      if (playPendingRef.current || !video.paused) return;
+      ensureMutedInline(video);
+      playPendingRef.current = true;
+      let promise: Promise<void> | undefined;
+      try {
+        promise = video.play();
+      } catch {
+        playPendingRef.current = false;
+        return;
+      }
+      if (promise && typeof promise.then === 'function') {
+        promise
+          .then(() => {
+            if (pauseIfCancelled && !wantsPlayingRef.current && !video.paused) {
+              video.pause();
+            }
+          })
+          .catch(() => {
+            // 等待下次交互或 canplay 再次尝试
+          })
+          .finally(() => {
+            playPendingRef.current = false;
+          });
+      } else {
+        playPendingRef.current = false;
+      }
+    };
+
+    const applyPendingSeek = (video: HTMLVideoElement) => {
+      if (pendingSeekRef.current === null || video.readyState < 1) return;
+      const target = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+      if (Math.abs(video.currentTime - target) > 0.04) {
+        try {
+          video.currentTime = target;
+          lastSeekAtRef.current = performance.now();
+        } catch {
+          // ignore if media not yet seekable
+        }
+      }
+    };
+
     useEffect(() => {
       const video = videoRef.current;
       if (!video) return;
-      video.muted = true;
-      video.defaultMuted = true;
-      video.volume = 0;
+
+      ensureMutedInline(video);
+      video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
+      video.setAttribute('x5-playsinline', 'true');
 
       const handleLoadedMetadata = () => {
         if (Number.isFinite(video.duration) && video.duration > 10) {
           mvDurationRef.current = video.duration;
           onDurationReady?.(video.duration);
         }
-        // 首次加载即定位至音频 00:00 对应的 MV 初始帧 (+0.9849s)
-        const mapped = audioToMvTime(0, mvDurationRef.current);
-        video.currentTime = mapped.time;
+        // 如果尚未收到更精确的待定位点，则默认定位到音频 00:00 对应的 MV 初始帧 (+0.9849s)
+        if (pendingSeekRef.current === null) {
+          pendingSeekRef.current = audioToMvTime(0, mvDurationRef.current).time;
+        }
+        applyPendingSeek(video);
+        if (wantsPlayingRef.current && !holdLastFrameRef.current && video.paused) {
+          requestPlay(video, false);
+        }
       };
 
-      const handleSeeked = () => {
+      const handleCanPlay = () => {
+        applyPendingSeek(video);
+        if (wantsPlayingRef.current && !holdLastFrameRef.current && video.paused) {
+          requestPlay(video, false);
+        }
         drawBlurredBackdrop();
       };
 
@@ -71,27 +142,50 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         drawBlurredBackdrop();
       };
 
+      const handleSeeked = () => {
+        drawBlurredBackdrop();
+      };
+
       video.addEventListener('loadedmetadata', handleLoadedMetadata);
+      video.addEventListener('canplay', handleCanPlay);
       video.addEventListener('loadeddata', handleLoadedData);
       video.addEventListener('seeked', handleSeeked);
 
       return () => {
         video.removeEventListener('loadedmetadata', handleLoadedMetadata);
+        video.removeEventListener('canplay', handleCanPlay);
         video.removeEventListener('loadeddata', handleLoadedData);
         video.removeEventListener('seeked', handleSeeked);
       };
     }, [onDurationReady]);
 
+    const unlockFromGesture = () => {
+      const video = videoRef.current;
+      if (!video) return;
+      ensureMutedInline(video);
+      // 打破 iOS WebKit 忽略 preload="auto" 的行为，在点击瞬间立即拉取视频流（避免打断正在加载中的请求）
+      if (video.readyState === 0 && video.networkState !== HTMLMediaElement.NETWORK_LOADING) {
+        try {
+          video.load();
+        } catch {
+          // ignore
+        }
+      }
+      // 在用户手势同步栈内提前拿到静音 play() 授权；若音频尚未完成解码则随后暂停等待
+      if (video.paused && !holdLastFrameRef.current) {
+        requestPlay(video, true);
+      }
+    };
+
     useImperativeHandle(ref, () => ({
+      unlockFromGesture,
+
       syncToAudioTime(audioTime: number, isPlaying: boolean, forceSeek = false) {
         const video = videoRef.current;
         if (!video) return;
 
-        // 多重静音保护
-        if (!video.muted || video.volume !== 0) {
-          video.muted = true;
-          video.volume = 0;
-        }
+        ensureMutedInline(video);
+        wantsPlayingRef.current = isPlaying;
 
         const mapped = audioToMvTime(audioTime, mvDurationRef.current);
         holdLastFrameRef.current = mapped.holdLastFrame;
@@ -100,8 +194,12 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           if (!video.paused) {
             video.pause();
           }
-          if (video.readyState >= 1 && Math.abs(video.currentTime - mapped.time) > 0.1) {
-            video.currentTime = mapped.time;
+          if (video.readyState >= 1) {
+            if (!video.seeking && Math.abs(video.currentTime - mapped.time) > 0.1) {
+              video.currentTime = mapped.time;
+            }
+          } else {
+            pendingSeekRef.current = mapped.time;
           }
           drawBlurredBackdrop();
           return;
@@ -114,36 +212,57 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           if (video.playbackRate !== 1) {
             video.playbackRate = 1;
           }
-          if (video.readyState >= 1 && (forceSeek || Math.abs(video.currentTime - mapped.time) > 0.04)) {
-            video.currentTime = mapped.time;
+          if (video.readyState >= 1) {
+            if ((forceSeek || Math.abs(video.currentTime - mapped.time) > 0.04) && (!video.seeking || forceSeek)) {
+              video.currentTime = mapped.time;
+            }
+          } else {
+            pendingSeekRef.current = mapped.time;
           }
           drawBlurredBackdrop();
           return;
         }
 
-        // 播放状态：确保 video 正在运行
-        if (video.paused && video.readyState >= 2) {
-          void video.play().catch(() => {
-            // 浏览器可能暂时拒绝自动播放，下一帧重试
-          });
+        // 播放状态：不再要求 readyState >= 2，避免 iOS WebKit 死锁
+        if (video.paused) {
+          requestPlay(video, false);
         }
 
-        if (video.readyState >= 1) {
-          const drift = video.currentTime - mapped.time;
-          const absDrift = Math.abs(drift);
-          const nowMs = performance.now();
+        if (video.readyState < 1) {
+          pendingSeekRef.current = mapped.time;
+          return;
+        }
 
-          if (forceSeek || (absDrift > 0.12 && nowMs - lastSeekAtRef.current > 220)) {
-            video.playbackRate = 1;
+        if (pendingSeekRef.current !== null) {
+          applyPendingSeek(video);
+        }
+
+        // 缓冲/寻址期间避免频繁写 currentTime 打断网络分段请求
+        if (video.seeking && !forceSeek) {
+          return;
+        }
+
+        const drift = video.currentTime - mapped.time;
+        const absDrift = Math.abs(drift);
+        const nowMs = performance.now();
+
+        if (
+          forceSeek ||
+          (video.readyState >= 2 && !video.seeking && absDrift > 0.14 && nowMs - lastSeekAtRef.current > 450)
+        ) {
+          video.playbackRate = 1;
+          try {
             video.currentTime = mapped.time;
             lastSeekAtRef.current = nowMs;
-          } else if (absDrift > 0.03) {
-            // 轻柔微调视频速率追平音频时钟，避免画面频繁跳帧
-            const adjust = drift > 0 ? -0.04 : 0.04;
-            video.playbackRate = 1 + adjust;
-          } else if (video.playbackRate !== 1) {
-            video.playbackRate = 1;
+          } catch {
+            pendingSeekRef.current = mapped.time;
           }
+        } else if (absDrift > 0.03) {
+          // 轻柔微调视频速率追平音频时钟，避免弱网画面频繁跳帧
+          const adjust = drift > 0 ? -0.04 : absDrift > 0.1 ? 0.06 : 0.04;
+          video.playbackRate = 1 + adjust;
+        } else if (video.playbackRate !== 1) {
+          video.playbackRate = 1;
         }
 
         drawBlurredBackdrop();
@@ -173,7 +292,16 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
     }));
 
     return (
-      <div className="mv-stage" aria-label="春日影 MV 画面">
+      <div
+        className="mv-stage"
+        aria-label="春日影 MV 画面"
+        onClick={() => {
+          // 若音频在播放但视频因系统限制被暂停，点一下画面即可手动唤醒
+          if (wantsPlayingRef.current && videoRef.current?.paused) {
+            unlockFromGesture();
+          }
+        }}
+      >
         <canvas
           ref={bgCanvasRef}
           className="mv-backdrop-canvas"
@@ -186,6 +314,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           ref={videoRef}
           className="mv-video"
           src={MV_URL}
+          poster={MV_POSTER_URL}
           muted
           playsInline
           preload="auto"
