@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="512" height="512" role="img" aria-label="全队五色樱花滑钮">
+  <defs>
+    <filter id="sakura-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#4A3440" flood-opacity="0.16" />
+    </filter>
+    <!-- 单片樱花花瓣（正上方 0°，花心在 100,100） -->
+    <path
+      id="petal"
+      d="M 100 96
+         C 92 78, 69 62, 68 42
+         C 67 24, 79 13, 91 14
+         C 95 14.5, 98.5 18.5, 100 23
+         C 101.5 18.5, 105 14.5, 109 14
+         C 121 13, 133 24, 132 42
+         C 131 62, 108 78, 100 96 Z"
+    />
+  </defs>
+  <g filter="url(#sakura-shadow)">
+    <!-- 顺时针：高松灯(上)、长崎爽世(右上)、椎名立希(右下)、若叶睦(左下)、丰川祥子(左上) -->
+    <use href="#petal" fill="#307899" transform="rotate(0 100 100)" />
+    <use href="#petal" fill="#946423" transform="rotate(72 100 100)" />
+    <use href="#petal" fill="#AE517C" transform="rotate(144 100 100)" />
+    <use href="#petal" fill="#377C6D" transform="rotate(216 100 100)" />
+    <use href="#petal" fill="#57599C" transform="rotate(288 100 100)" />
+    <!-- 白色瓣脉 -->
+    <g stroke="#FFFDFB" stroke-width="2.6" stroke-linecap="round" opacity="0.92">
+      <line x1="100" y1="86" x2="100" y2="54" transform="rotate(0 100 100)" />
+      <line x1="100" y1="86" x2="100" y2="54" transform="rotate(72 100 100)" />
+      <line x1="100" y1="86" x2="100" y2="54" transform="rotate(144 100 100)" />
+      <line x1="100" y1="86" x2="100" y2="54" transform="rotate(216 100 100)" />
+      <line x1="100" y1="86" x2="100" y2="54" transform="rotate(288 100 100)" />
+    </g>
+    <!-- 花心白底环与暖金花蕊 -->
+    <circle cx="100" cy="100" r="17" fill="#FFFDFB" />
+    <circle cx="100" cy="100" r="10.5" fill="#F2B351" />
+  </g>
+</svg>

@@ -1,0 +1,1029 @@
+:root {
+  --bg-page: #f7eef2;
+  --bg-card: #fffdfb;
+  --bg-control: #fcecf1;
+  --bg-team: #fbe8ef;
+  --bg-track: #eadde2;
+  --tick-color: #d6c3cb;
+  --tick-zero: #8a6f7b;
+  --sakura-pink: #c84b70;
+  --sakura-pink-hover: #b43e62;
+  --text-main: #4a3440;
+  --text-sub: #8a6f7b;
+  --divider: #f0e3e8;
+  --shadow-card: 0 14px 40px rgba(74, 52, 64, 0.12);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: radial-gradient(circle at 18% 12%, #fff5f8 0%, #f6eaef 55%, #f0e1e8 100%);
+  color: var(--text-main);
+  font-family:
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Microsoft YaHei',
+    'Noto Sans SC',
+    system-ui,
+    -apple-system,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-shell {
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+/* =========================================
+   电脑端默认布局（对应 761×360 / 761×50 / 761×150 等比放大）
+   ========================================= */
+.player-card {
+  position: relative;
+  width: min(100%, 980px);
+  max-height: calc(100dvh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+  border: 1px solid rgba(200, 75, 112, 0.1);
+}
+
+.media-column {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+/* MV 舞台：宽区等比居中完整保留 16:9 原画与上下歌词，两侧用同帧模糊填充 */
+.mv-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 761 / 360;
+  max-height: 52dvh;
+  background: #2e2630;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mv-backdrop-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(22px) brightness(0.9) saturate(1.12);
+  transform: scale(1.18);
+  pointer-events: none;
+}
+
+.mv-backdrop-tint {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 240, 245, 0.08) 0%,
+    rgba(255, 240, 245, 0) 15%,
+    rgba(255, 240, 245, 0) 85%,
+    rgba(255, 240, 245, 0.08) 100%
+  );
+  pointer-events: none;
+}
+
+.mv-video {
+  position: relative;
+  z-index: 1;
+  height: 100%;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+/* =========================================
+   樱粉控制条
+   ========================================= */
+.control-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 60px;
+  padding: 0 18px;
+  background: var(--bg-control);
+  border-top: 1px solid rgba(200, 75, 112, 0.08);
+  border-bottom: 1px solid rgba(200, 75, 112, 0.12);
+  flex-shrink: 0;
+}
+
+.play-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: var(--sakura-pink);
+  color: #fffdfb;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  box-shadow: 0 3px 10px rgba(200, 75, 112, 0.28);
+  transition: transform 90ms ease, background-color 120ms ease;
+}
+
+.play-btn:hover:not(:disabled) {
+  background: var(--sakura-pink-hover);
+  transform: scale(1.04);
+}
+
+.play-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.play-btn:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.btn-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2.2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.undo-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(200, 75, 112, 0.25);
+  background: rgba(255, 253, 251, 0.82);
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: all 120ms ease;
+}
+
+.undo-btn:hover:not(:disabled) {
+  background: #fffdfb;
+  border-color: var(--sakura-pink);
+  color: var(--sakura-pink);
+}
+
+.undo-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.undo-btn.is-replaying {
+  background: var(--sakura-pink);
+  color: #fffdfb;
+  border-color: var(--sakura-pink);
+  animation: pulse-soft 1.1s ease-in-out infinite;
+}
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(200, 75, 112, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(200, 75, 112, 0);
+  }
+}
+
+.time-text {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-main);
+  min-width: 40px;
+  flex-shrink: 0;
+}
+
+.time-current {
+  text-align: right;
+}
+
+.time-total {
+  text-align: left;
+  color: var(--text-sub);
+}
+
+.timeline-wrap {
+  position: relative;
+  flex: 1;
+  height: 44px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-bottom: 13px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.chorus-layer {
+  position: relative;
+  width: 100%;
+  height: 18px;
+}
+
+.chorus-marker-btn {
+  position: absolute;
+  bottom: -6px;
+  transform: translateX(-50%);
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  z-index: 3;
+}
+
+.chorus-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sakura-pink);
+  white-space: nowrap;
+  line-height: 1.1;
+  transition: transform 90ms ease;
+}
+
+.chorus-marker-btn:hover .chorus-label {
+  transform: translateY(-1px) scale(1.06);
+}
+
+.chorus-tick {
+  width: 2.5px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--sakura-pink);
+}
+
+.timeline-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(138, 111, 123, 0.24);
+}
+
+.timeline-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--sakura-pink);
+}
+
+.timeline-thumb {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--sakura-pink);
+  border: 2px solid #fffdfb;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 5px rgba(74, 52, 64, 0.28);
+  pointer-events: none;
+}
+
+/* =========================================
+   变阻器面板（电脑端：六列并排竖滑块，最右全队粉底）
+   ========================================= */
+.rheostat-column {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card);
+}
+
+.rheostat-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  min-height: 248px;
+}
+
+.rheostat-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 6px 10px;
+  border-right: 1px solid var(--divider);
+  background: var(--bg-card);
+}
+
+.rheostat-col:last-child {
+  border-right: none;
+}
+
+.rheostat-col.team-col {
+  background: var(--bg-team);
+  border-left: 1px solid rgba(200, 75, 112, 0.14);
+}
+
+.rheostat-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.member-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.member-sakura-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.member-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.member-instrument {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.2;
+}
+
+/* 竖滑块轨道区（扩大热区防止误滑） */
+.rheostat-track-area.vertical {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 140px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  touch-action: none;
+  padding: 24px 0;
+}
+
+.rheostat-col.is-dragging .rheostat-track-area.vertical {
+  cursor: grabbing;
+}
+
+.vertical-track {
+  position: relative;
+  width: 7px;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--bg-track);
+}
+
+.team-track {
+  background: #ebd0da;
+}
+
+.vertical-fill {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  border-radius: 999px;
+}
+
+/* 刻度与数值标签（留足 24px+ 净距，避免 44px 头像滑钮遮挡刻度与 0/+12/−12 数字） */
+.rheostat-scale-left {
+  position: relative;
+  width: 16px;
+  height: 100%;
+  margin-right: 24px;
+  pointer-events: none;
+}
+
+.scale-tick {
+  position: absolute;
+  right: 0;
+  width: 9px;
+  height: 1.6px;
+  border-radius: 2px;
+  background: var(--tick-color);
+  transform: translateY(-50%);
+}
+
+.scale-tick.is-zero {
+  width: 14px;
+  height: 2px;
+  background: var(--tick-zero);
+}
+
+.scale-tick.is-edge {
+  width: 11px;
+}
+
+.rheostat-scale-right {
+  position: relative;
+  width: 26px;
+  height: 100%;
+  margin-left: 24px;
+  pointer-events: none;
+}
+
+.scale-num {
+  position: absolute;
+  left: 0;
+  transform: translateY(-50%);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+/* 角色头像滑钮本身 */
+.avatar-knob-wrap {
+  position: absolute;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 4;
+  transition: transform 80ms ease;
+  filter: drop-shadow(0 2px 5px rgba(74, 52, 64, 0.22));
+}
+
+.rheostat-col.is-dragging .avatar-knob-wrap {
+  transform: translate(-50%, -50%) scale(1.1);
+  filter: drop-shadow(0 4px 10px rgba(74, 52, 64, 0.3));
+}
+
+.avatar-knob-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  border-radius: 50%;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+/* 全队五色樱花滑钮定位 */
+.sakura-knob-pos.vertical {
+  position: absolute;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.sakura-knob-pos.horizontal {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.team-sakura-knob {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.rheostat-readout {
+  margin-top: 10px;
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  min-height: 18px;
+  flex-shrink: 0;
+}
+
+/* =========================================
+   横向全队滑块（手机竖屏 / 手机横屏共用）
+   ========================================= */
+.team-horizontal-panel {
+  background: var(--bg-team);
+  border-radius: 12px;
+  margin: 8px 10px 10px;
+  padding: 10px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid rgba(200, 75, 112, 0.14);
+  flex-shrink: 0;
+}
+
+.team-h-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.team-h-title-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.team-h-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--sakura-pink);
+}
+
+.team-h-sub {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.team-h-readout {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--sakura-pink);
+}
+
+.rheostat-track-area.horizontal {
+  position: relative;
+  width: 100%;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  padding: 0 22px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.horizontal-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: #ebd0da;
+}
+
+.horizontal-zero-tick {
+  position: absolute;
+  left: 50%;
+  top: -5px;
+  width: 2px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--tick-zero);
+  transform: translateX(-50%);
+  opacity: 0.7;
+}
+
+.horizontal-fill {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.team-h-scale {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 14px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-sub);
+}
+
+/* =========================================
+   加载与失败重试遮罩
+   ========================================= */
+.load-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 248, 250, 0.84);
+  backdrop-filter: blur(8px);
+}
+
+.load-card {
+  width: min(86%, 320px);
+  padding: 22px 24px;
+  border-radius: 16px;
+  background: #fffdfb;
+  border: 1px solid rgba(200, 75, 112, 0.2);
+  box-shadow: 0 12px 32px rgba(74, 52, 64, 0.14);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.load-sakura-spin img {
+  display: block;
+  animation: spin 3.2s linear infinite;
+}
+
+.load-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.load-title.error-title {
+  color: var(--sakura-pink);
+}
+
+.load-sub {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+
+.load-progress-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: #f2dfe6;
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.load-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f39ab4, #c84b70);
+  transition: width 180ms ease;
+}
+
+.load-pct {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--sakura-pink);
+}
+
+.retry-btn {
+  margin-top: 6px;
+  height: 36px;
+  padding: 0 22px;
+  border: none;
+  border-radius: 999px;
+  background: var(--sakura-pink);
+  color: #fffdfb;
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.retry-btn:hover {
+  background: var(--sakura-pink-hover);
+}
+
+/* =========================================
+   手机竖屏 B（<= 767px 且竖屏）
+   顶部 MV -> 中控制条 -> 五人并排竖滑块 -> 底部横放全队滑块
+   ========================================= */
+@media (max-width: 767px) and (orientation: portrait) {
+  .app-shell {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .player-card {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+    background: var(--bg-page);
+  }
+
+  .mv-stage {
+    aspect-ratio: 16 / 9;
+    max-height: 31dvh;
+  }
+
+  .control-bar {
+    height: 54px;
+    padding: 0 10px;
+    gap: 7px;
+  }
+
+  .play-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .undo-btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .time-text {
+    font-size: 11.5px;
+    min-width: 33px;
+  }
+
+  .rheostat-column {
+    flex: 1;
+    background: var(--bg-page);
+    padding: 8px 6px 6px;
+    gap: 2px;
+  }
+
+  .rheostat-grid {
+    flex: 1;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 5px;
+    min-height: 0;
+  }
+
+  .rheostat-col {
+    border-right: none;
+    border-radius: 10px;
+    padding: 8px 2px 8px;
+    background: #fffdfb;
+    box-shadow: 0 2px 8px rgba(74, 52, 64, 0.05);
+  }
+
+  .rheostat-header {
+    margin-bottom: 6px;
+  }
+
+  .member-title-row {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .member-name {
+    font-size: 12px;
+  }
+
+  .member-instrument {
+    font-size: 10.5px;
+  }
+
+  .rheostat-track-area.vertical {
+    min-height: 150px;
+    padding: 18px 0;
+  }
+
+  .rheostat-scale-left {
+    width: 7px;
+    margin-right: 16px;
+  }
+
+  .scale-tick {
+    width: 5px;
+  }
+
+  .scale-tick.is-zero {
+    width: 7px;
+  }
+
+  .rheostat-scale-right {
+    width: 17px;
+    margin-left: 17px;
+  }
+
+  .scale-num {
+    font-size: 9px;
+  }
+
+  .avatar-knob-wrap {
+    width: 35px;
+    height: 35px;
+  }
+
+  .rheostat-readout {
+    margin-top: 6px;
+    font-size: 13.5px;
+  }
+
+  .team-horizontal-panel {
+    margin: 6px 2px 4px;
+    padding: 8px 14px 6px;
+  }
+}
+
+/* =========================================
+   手机横屏（左右分栏：左 MV+控制条，右 五竖一横）
+   ========================================= */
+@media (orientation: landscape) and (max-height: 560px),
+  (orientation: landscape) and (max-width: 960px) {
+  .app-shell {
+    padding: 0;
+    align-items: stretch;
+  }
+
+  .player-card {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    flex-direction: row;
+    border-radius: 0;
+    border: none;
+    box-shadow: none;
+  }
+
+  .media-column {
+    width: 52%;
+    height: 100%;
+    background: #221c24;
+    justify-content: center;
+  }
+
+  .mv-stage {
+    flex: 1;
+    width: 100%;
+    aspect-ratio: auto;
+    max-height: none;
+  }
+
+  .control-bar {
+    height: 50px;
+    padding: 0 10px;
+    gap: 7px;
+    border-bottom: none;
+  }
+
+  .play-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .undo-btn {
+    height: 27px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .time-text {
+    font-size: 11px;
+    min-width: 32px;
+  }
+
+  .rheostat-column {
+    width: 48%;
+    height: 100%;
+    background: var(--bg-page);
+    padding: 6px 6px 4px;
+  }
+
+  .rheostat-grid {
+    flex: 1;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+    min-height: 0;
+  }
+
+  .rheostat-col {
+    border-right: none;
+    border-radius: 8px;
+    padding: 6px 1px 5px;
+    background: #fffdfb;
+  }
+
+  .rheostat-header {
+    margin-bottom: 4px;
+    gap: 1px;
+  }
+
+  .member-title-row {
+    gap: 2px;
+  }
+
+  .member-sakura-svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  .member-name {
+    font-size: 11px;
+  }
+
+  .member-instrument {
+    font-size: 9.5px;
+  }
+
+  .rheostat-track-area.vertical {
+    min-height: 110px;
+    padding: 15px 0;
+  }
+
+  .rheostat-scale-left {
+    width: 7px;
+    margin-right: 15px;
+  }
+
+  .scale-tick {
+    width: 5px;
+  }
+
+  .scale-tick.is-zero {
+    width: 7px;
+  }
+
+  .rheostat-scale-right {
+    width: 16px;
+    margin-left: 16px;
+  }
+
+  .scale-num {
+    font-size: 8.5px;
+  }
+
+  .avatar-knob-wrap {
+    width: 33px;
+    height: 33px;
+  }
+
+  .rheostat-readout {
+    margin-top: 3px;
+    font-size: 12px;
+  }
+
+  .team-horizontal-panel {
+    margin: 5px 0 2px;
+    padding: 5px 10px 4px;
+    gap: 2px;
+    border-radius: 9px;
+  }
+
+  .team-h-title {
+    font-size: 12.5px;
+  }
+
+  .team-h-sub {
+    font-size: 10px;
+  }
+
+  .team-h-readout {
+    font-size: 12.5px;
+  }
+
+  .rheostat-track-area.horizontal {
+    height: 36px;
+    padding: 0 18px;
+  }
+
+  .sakura-knob-pos.horizontal .team-sakura-knob,
+  .sakura-knob-pos.horizontal .team-sakura-knob svg {
+    width: 34px !important;
+    height: 34px !important;
+  }
+
+  .team-h-scale {
+    font-size: 9.5px;
+    padding: 0 12px;
+  }
+}

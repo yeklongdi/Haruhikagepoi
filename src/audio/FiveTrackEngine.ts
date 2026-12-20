@@ -1,0 +1,652 @@
+import {
+  DEFAULT_AUDIO_DURATION,
+  EFFECTIVE_MAX,
+  EFFECTIVE_MIN,
+  MASTER_MIX_GAIN,
+  MEMBER_IDS,
+  MEMBERS,
+  SIGNALSMITH_VENDOR_URL,
+  type MemberId,
+} from '../core/constants';
+import { clamp } from '../core/pitchMath';
+
+interface StretchScheduleOptions {
+  output?: number;
+  outputTime?: number;
+  active?: boolean;
+  input?: number;
+  rate?: number;
+  semitones?: number;
+  tonalityHz?: number;
+  formantSemitones?: number;
+  formantCompensation?: boolean;
+  formantBaseHz?: number;
+}
+
+interface StretchNode extends AudioWorkletNode {
+  inputTime: number;
+  configure(config: {
+    preset?: 'default' | 'cheaper';
+    blockMs?: number | null;
+    intervalMs?: number;
+    splitComputation?: boolean;
+  }): Promise<void>;
+  latency(): Promise<number>;
+  schedule(options: StretchScheduleOptions): Promise<unknown>;
+}
+
+type SignalsmithStretchFactory = (
+  audioContext: AudioContext,
+  options?: AudioWorkletNodeOptions,
+) => Promise<StretchNode>;
+
+export type EngineLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface EngineLoadProgress {
+  completedTracks: number;
+  totalTracks: number;
+  fraction: number;
+  currentTrackLabel: string;
+}
+
+interface TrackEntry {
+  id: MemberId;
+  stemLabel: string;
+  isVocal: boolean;
+  buffer: AudioBuffer;
+  stretchNode: StretchNode;
+  gain: GainNode;
+  activeSource: AudioBufferSourceNode | null;
+  duration: number;
+}
+
+export interface AudioMetrics {
+  rms: number;
+  peak: number;
+  peakFrequencyHz: number;
+  spectralCentroidHz: number;
+  contextState: AudioContextState;
+  sampleRate: number;
+  outputLatencySec: number;
+  workletLatencySec: number;
+}
+
+/**
+ * 动态加载未混淆的官方 SignalsmithStretch.mjs（避免打包器重命名破坏 Blob Worklet 序列化）
+ */
+async function loadSignalsmithFactory(): Promise<SignalsmithStretchFactory> {
+  const mod = (await import(/* @vite-ignore */ SIGNALSMITH_VENDOR_URL)) as {
+    default: SignalsmithStretchFactory;
+  };
+  if (typeof mod?.default !== 'function') {
+    throw new Error('音频变调处理器加载失败：SignalsmithStretch 导出异常');
+  }
+  return mod.default;
+}
+
+/**
+ * 五轨独立实时定速变调引擎
+ * 架构：5 × [AudioBufferSourceNode(playbackRate=1) -> SignalsmithStretch(live-input) -> GainNode]
+ *       -> masterMixGain(0.68) -> DynamicsCompressorNode(防削波限幅) -> fadeGain -> analyser -> destination
+ *
+ * - 严格使用 P6-P10 五条独立音轨，绝不使用合奏混音代替
+ * - 绝不修改 playbackRate，五轨共享同一 AudioContext 硬件采样时钟原子起播与跳转
+ * - 零偏移轨仍经过完全相同的 SignalsmithStretch 处理链，保证与变调轨完全同延迟对齐
+ * - P6 人声采用夸张变声：formantCompensation=false, formantSemitones=0（共振峰随音高变化）
+ * - getHeardAudioTime() 补偿 AudioWorklet 算法延迟与设备输出延迟，避免音画偏差
+ */
+export class FiveTrackEngine {
+  private ctx: AudioContext | null = null;
+  private tracks = new Map<MemberId, TrackEntry>();
+  private masterMixGain: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
+  private fadeGain: GainNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private fftData: Float32Array<ArrayBuffer> | null = null;
+  private timeData: Float32Array<ArrayBuffer> | null = null;
+
+  private loadStatus: EngineLoadStatus = 'idle';
+  private loadPromise: Promise<void> | null = null;
+  private errorMessage: string | null = null;
+
+  private duration = DEFAULT_AUDIO_DURATION;
+  private isPlayingState = false;
+  private anchorAudioTime = 0;
+  private anchorCtxTime = 0;
+  private pausedAt = 0;
+  private workletLatencySec = 0;
+
+  private currentSemitones: Record<MemberId, number> = {
+    tomori: 0,
+    soyo: 0,
+    taki: 0,
+    mutsumi: 0,
+    sakiko: 0,
+  };
+
+  private lastScheduleSendMs = 0;
+  private pendingScheduleTimer: number | null = null;
+  private onEndedCallback: (() => void) | null = null;
+  private endedFired = false;
+
+  setOnEnded(cb: (() => void) | null): void {
+    this.onEndedCallback = cb;
+  }
+
+  getLoadStatus(): EngineLoadStatus {
+    return this.loadStatus;
+  }
+
+  getErrorMessage(): string | null {
+    return this.errorMessage;
+  }
+
+  getDuration(): number {
+    return this.duration;
+  }
+
+  isPlaying(): boolean {
+    return this.isPlayingState;
+  }
+
+  getContextState(): AudioContextState | 'closed-uninitialized' {
+    return this.ctx ? this.ctx.state : 'closed-uninitialized';
+  }
+
+  /**
+   * 仅支持显式测试参数 ?simulateFail=p6 验证加载失败与重试链路
+   */
+  private shouldSimulateFail(memberId: MemberId): boolean {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    const flag = params.get('simulateFail');
+    if (!flag) return false;
+    const key = `haruhikage_sim_fail_used_${flag}`;
+    if (window.sessionStorage.getItem(key) === '1') return false;
+    if (
+      flag === 'all' ||
+      (flag === 'p6' && memberId === 'tomori') ||
+      flag === memberId
+    ) {
+      window.sessionStorage.setItem(key, '1');
+      return true;
+    }
+    return false;
+  }
+
+  private ensureContext(): AudioContext {
+    if (!this.ctx) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+
+      this.masterMixGain = this.ctx.createGain();
+      this.masterMixGain.gain.value = MASTER_MIX_GAIN;
+
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -2;
+      this.limiter.knee.value = 6;
+      this.limiter.ratio.value = 12;
+      this.limiter.attack.value = 0.002;
+      this.limiter.release.value = 0.08;
+
+      this.fadeGain = this.ctx.createGain();
+      this.fadeGain.gain.value = 1;
+
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 4096;
+      this.analyser.smoothingTimeConstant = 0.25;
+      this.fftData = new Float32Array(new ArrayBuffer(this.analyser.frequencyBinCount * 4));
+      this.timeData = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
+
+      this.masterMixGain.connect(this.limiter);
+      this.limiter.connect(this.fadeGain);
+      this.fadeGain.connect(this.analyser);
+      this.analyser.connect(this.ctx.destination);
+    }
+    return this.ctx;
+  }
+
+  async unlock(): Promise<void> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+  }
+
+  async load(onProgress?: (progress: EngineLoadProgress) => void): Promise<void> {
+    if (this.loadStatus === 'ready') return;
+    if (this.loadPromise) return this.loadPromise;
+
+    this.loadStatus = 'loading';
+    this.errorMessage = null;
+
+    this.loadPromise = (async () => {
+      try {
+        const ctx = this.ensureContext();
+        const createStretch = await loadSignalsmithFactory();
+
+        await this.clearTracks();
+
+        const total = MEMBERS.length;
+        let maxDuration = 0;
+
+        for (let i = 0; i < total; i++) {
+          const member = MEMBERS[i];
+          onProgress?.({
+            completedTracks: i,
+            totalTracks: total,
+            fraction: i / total,
+            currentTrackLabel: `正在加载 ${member.name}（${member.stemLabel}）`,
+          });
+
+          if (this.shouldSimulateFail(member.id)) {
+            throw new Error(`模拟网络故障：未能加载 ${member.stemLabel}`);
+          }
+
+          const resp = await fetch(member.audioUrl, { cache: 'default' });
+          if (!resp.ok) {
+            throw new Error(`无法加载 ${member.stemLabel}（HTTP ${resp.status}）`);
+          }
+          const arrayBuf = await resp.arrayBuffer();
+          const audioBuf = await ctx.decodeAudioData(arrayBuf);
+
+          // 实时输入模式：AudioBufferSourceNode -> SignalsmithStretch
+          const stretchNode = await createStretch(ctx, {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+          });
+
+          // default 高质量多复音 STFT + splitComputation 平摊每渲染帧 CPU 开销
+          await stretchNode.configure({ preset: 'default', splitComputation: true });
+
+          const gain = ctx.createGain();
+          gain.gain.value = 1.0;
+
+          stretchNode.connect(gain);
+          gain.connect(this.masterMixGain!);
+
+          const trackDuration = audioBuf.duration;
+          if (trackDuration > maxDuration) maxDuration = trackDuration;
+
+          if (i === 0) {
+            this.workletLatencySec = await stretchNode.latency();
+          }
+
+          this.tracks.set(member.id, {
+            id: member.id,
+            stemLabel: member.stemLabel,
+            isVocal: member.isVocal,
+            buffer: audioBuf,
+            stretchNode,
+            gain,
+            activeSource: null,
+            duration: trackDuration,
+          });
+
+          onProgress?.({
+            completedTracks: i + 1,
+            totalTracks: total,
+            fraction: (i + 1) / total,
+            currentTrackLabel: `已就绪 ${member.name}（${member.stemLabel}）`,
+          });
+        }
+
+        if (maxDuration > 0) {
+          this.duration = maxDuration;
+        }
+        this.loadStatus = 'ready';
+      } catch (err) {
+        await this.clearTracks();
+        this.loadStatus = 'error';
+        this.errorMessage = err instanceof Error ? err.message : '音频加载失败，请重试';
+        throw err;
+      } finally {
+        this.loadPromise = null;
+      }
+    })();
+
+    return this.loadPromise;
+  }
+
+  private stopActiveSources(stopAtCtxTime?: number): void {
+    for (const entry of this.tracks.values()) {
+      const src = entry.activeSource;
+      if (!src) continue;
+      entry.activeSource = null;
+      try {
+        if (typeof stopAtCtxTime === 'number') {
+          src.stop(stopAtCtxTime);
+        } else {
+          src.stop();
+        }
+      } catch {
+        // already stopped
+      }
+      // 延迟断开防止正在淡出的尾样本被硬切爆音
+      window.setTimeout(() => {
+        try {
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 80);
+    }
+  }
+
+  private async clearTracks(): Promise<void> {
+    this.stopActiveSources();
+    for (const entry of this.tracks.values()) {
+      try {
+        entry.stretchNode.disconnect();
+        entry.gain.disconnect();
+      } catch {
+        // ignore disconnect error
+      }
+    }
+    this.tracks.clear();
+  }
+
+  private getOutputLatencySec(): number {
+    if (!this.ctx) return 0;
+    const base = Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
+    const out = Number.isFinite(
+      (this.ctx as AudioContext & { outputLatency?: number }).outputLatency,
+    )
+      ? (this.ctx as AudioContext & { outputLatency: number }).outputLatency
+      : 0;
+    return clamp(base + out, 0, 0.25);
+  }
+
+  /**
+   * 原子启动五条独立音轨从 posSec 同步播放（绝不改变 playbackRate）
+   */
+  private startAllSources(posSec: number): void {
+    const ctx = this.ctx;
+    if (!ctx || this.tracks.size !== MEMBER_IDS.length) return;
+
+    const clampedPos = clamp(posSec, 0, this.duration);
+    const now = ctx.currentTime;
+    const stopOldAt = now + 0.015;
+    const startAt = now + 0.032;
+
+    if (this.fadeGain) {
+      const g = this.fadeGain.gain;
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(Math.max(0.0001, g.value), now);
+      g.linearRampToValueAtTime(0.0001, stopOldAt);
+      g.setValueAtTime(0.0001, Math.max(stopOldAt, startAt - 0.002));
+      g.linearRampToValueAtTime(1.0, startAt + 0.02);
+    }
+
+    this.stopActiveSources(stopOldAt);
+
+    for (const id of MEMBER_IDS) {
+      const entry = this.tracks.get(id);
+      if (!entry) continue;
+
+      const src = ctx.createBufferSource();
+      src.buffer = entry.buffer;
+      src.playbackRate.value = 1;
+      src.connect(entry.stretchNode);
+
+      if (clampedPos < entry.duration) {
+        src.start(startAt, clampedPos);
+      }
+      entry.activeSource = src;
+
+      const semitones = clamp(this.currentSemitones[id], EFFECTIVE_MIN, EFFECTIVE_MAX);
+      void entry.stretchNode.schedule({
+        output: startAt,
+        outputTime: startAt,
+        active: true,
+        semitones,
+        // P6 人声采用夸张变声（共振峰随音高同向移动）
+        formantCompensation: false,
+        formantSemitones: 0,
+        formantBaseHz: 0,
+        tonalityHz: 8000,
+      });
+    }
+
+    this.anchorAudioTime = clampedPos;
+    this.anchorCtxTime = startAt;
+    this.pausedAt = clampedPos;
+    this.isPlayingState = true;
+    this.endedFired = false;
+  }
+
+  async play(fromAudioTime?: number): Promise<void> {
+    await this.unlock();
+    if (this.loadStatus !== 'ready') {
+      await this.load();
+    }
+    const startPos =
+      typeof fromAudioTime === 'number'
+        ? fromAudioTime
+        : this.pausedAt >= this.duration - 0.05
+          ? 0
+          : this.pausedAt;
+
+    this.startAllSources(startPos);
+  }
+
+  pause(): void {
+    const ctx = this.ctx;
+    if (!this.isPlayingState) return;
+
+    const currentPos = this.getHeardAudioTime();
+    this.pausedAt = currentPos;
+    this.isPlayingState = false;
+
+    if (this.pendingScheduleTimer !== null) {
+      window.clearTimeout(this.pendingScheduleTimer);
+      this.pendingScheduleTimer = null;
+    }
+
+    if (ctx) {
+      const now = ctx.currentTime;
+      const stopAt = now + 0.02;
+      if (this.fadeGain) {
+        const g = this.fadeGain.gain;
+        g.cancelScheduledValues(now);
+        g.setValueAtTime(Math.max(0.0001, g.value), now);
+        g.linearRampToValueAtTime(0.0001, stopAt);
+      }
+      this.stopActiveSources(stopAt + 0.005);
+      for (const id of MEMBER_IDS) {
+        const entry = this.tracks.get(id);
+        if (!entry) continue;
+        void entry.stretchNode.schedule({
+          output: stopAt + 0.005,
+          outputTime: stopAt + 0.005,
+          active: false,
+        });
+      }
+    } else {
+      this.stopActiveSources();
+    }
+  }
+
+  seek(targetAudioTime: number): void {
+    const clamped = clamp(targetAudioTime, 0, this.duration);
+    this.endedFired = false;
+
+    if (!this.isPlayingState) {
+      this.pausedAt = clamped;
+      this.anchorAudioTime = clamped;
+      return;
+    }
+
+    this.startAllSources(clamped);
+  }
+
+  setEffectiveSemitones(map: Record<MemberId, number>): void {
+    let changed = false;
+    for (const id of MEMBER_IDS) {
+      const next = clamp(map[id], EFFECTIVE_MIN, EFFECTIVE_MAX);
+      if (Math.abs(next - this.currentSemitones[id]) > 1e-4) {
+        this.currentSemitones[id] = next;
+        changed = true;
+      }
+    }
+    if (!changed || !this.isPlayingState || !this.ctx) return;
+
+    const nowMs = performance.now();
+    const minIntervalMs = 16;
+    const elapsed = nowMs - this.lastScheduleSendMs;
+
+    if (elapsed >= minIntervalMs) {
+      this.flushSemitones();
+    } else if (this.pendingScheduleTimer === null) {
+      this.pendingScheduleTimer = window.setTimeout(() => {
+        this.pendingScheduleTimer = null;
+        this.flushSemitones();
+      }, minIntervalMs - elapsed);
+    }
+  }
+
+  private flushSemitones(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.isPlayingState) return;
+    this.lastScheduleSendMs = performance.now();
+
+    const applyAt = ctx.currentTime + 0.012;
+    for (const id of MEMBER_IDS) {
+      const entry = this.tracks.get(id);
+      if (!entry) continue;
+      void entry.stretchNode.schedule({
+        output: applyAt,
+        outputTime: applyAt,
+        active: true,
+        semitones: this.currentSemitones[id],
+        formantCompensation: false,
+        formantSemitones: 0,
+        formantBaseHz: 0,
+        tonalityHz: 8000,
+      });
+    }
+  }
+
+  /**
+   * 返回观众实际听到的歌曲时间（补偿 AudioWorklet 处理延迟 + 设备输出延迟）
+   * 抵达 duration 时干净停止并触发 onEnded（不做循环）
+   */
+  getHeardAudioTime(): number {
+    if (!this.isPlayingState || !this.ctx) {
+      return clamp(this.pausedAt, 0, this.duration);
+    }
+    const pipelineLatency = this.getOutputLatencySec() + this.workletLatencySec;
+    const raw = this.anchorAudioTime + (this.ctx.currentTime - this.anchorCtxTime) - pipelineLatency;
+    const clamped = clamp(raw, 0, this.duration);
+
+    if (raw >= this.duration && !this.endedFired) {
+      this.endedFired = true;
+      this.isPlayingState = false;
+      this.pausedAt = this.duration;
+      const stopAt = this.ctx.currentTime + 0.015;
+      this.stopActiveSources(stopAt);
+      for (const id of MEMBER_IDS) {
+        const entry = this.tracks.get(id);
+        if (!entry) continue;
+        void entry.stretchNode.schedule({
+          output: stopAt,
+          outputTime: stopAt,
+          active: false,
+        });
+      }
+      this.onEndedCallback?.();
+    }
+
+    return clamped;
+  }
+
+  getAudioMetrics(): AudioMetrics {
+    if (!this.ctx || !this.analyser || !this.fftData || !this.timeData) {
+      return {
+        rms: 0,
+        peak: 0,
+        peakFrequencyHz: 0,
+        spectralCentroidHz: 0,
+        contextState: this.ctx ? this.ctx.state : 'suspended',
+        sampleRate: 48000,
+        outputLatencySec: 0,
+        workletLatencySec: this.workletLatencySec,
+      };
+    }
+
+    this.analyser.getFloatTimeDomainData(this.timeData);
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < this.timeData.length; i++) {
+      const v = this.timeData[i];
+      sumSq += v * v;
+      const abs = Math.abs(v);
+      if (abs > peak) peak = abs;
+    }
+    const rms = Math.sqrt(sumSq / this.timeData.length);
+
+    this.analyser.getFloatFrequencyData(this.fftData);
+    const binWidth = this.ctx.sampleRate / this.analyser.fftSize;
+    let maxDb = -Infinity;
+    let maxBin = 0;
+    let weightedSum = 0;
+    let magSum = 0;
+    const startBin = Math.max(1, Math.floor(60 / binWidth));
+    const endBin = Math.min(this.fftData.length - 1, Math.ceil(10000 / binWidth));
+    for (let i = startBin; i <= endBin; i++) {
+      const db = this.fftData[i];
+      if (db > maxDb) {
+        maxDb = db;
+        maxBin = i;
+      }
+      const mag = Math.pow(10, Math.max(-100, db) / 20);
+      weightedSum += i * binWidth * mag;
+      magSum += mag;
+    }
+
+    return {
+      rms,
+      peak,
+      peakFrequencyHz: maxDb > -90 ? maxBin * binWidth : 0,
+      spectralCentroidHz: magSum > 1e-8 ? weightedSum / magSum : 0,
+      contextState: this.ctx.state,
+      sampleRate: this.ctx.sampleRate,
+      outputLatencySec: this.getOutputLatencySec(),
+      workletLatencySec: this.workletLatencySec,
+    };
+  }
+
+  setDebugTrackGains(gains: Partial<Record<MemberId, number>>): void {
+    for (const id of MEMBER_IDS) {
+      const entry = this.tracks.get(id);
+      if (!entry) continue;
+      if (typeof gains[id] === 'number') {
+        entry.gain.gain.value = gains[id]!;
+      }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.pendingScheduleTimer !== null) {
+      window.clearTimeout(this.pendingScheduleTimer);
+      this.pendingScheduleTimer = null;
+    }
+    this.isPlayingState = false;
+    await this.clearTracks();
+    if (this.ctx) {
+      try {
+        await this.ctx.close();
+      } catch {
+        // ignore close error
+      }
+      this.ctx = null;
+    }
+    this.masterMixGain = null;
+    this.limiter = null;
+    this.fadeGain = null;
+    this.analyser = null;
+  }
+}

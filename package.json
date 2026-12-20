@@ -1,0 +1,29 @@
+{
+  "name": "haruhikage-rheostat",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "00012 春日影滑动变阻器 - 五轨独立实时定速变调本地网页",
+  "scripts": {
+    "prepare:media": "node scripts/prepare-media.mjs",
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "signalsmith-stretch": "1.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.1.0",
+    "vitest": "^3.0.5"
+  }
+}
