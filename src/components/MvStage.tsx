@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
+import { useEffect, useImperativeHandle, useRef, forwardRef, type ReactNode } from 'react';
 import { DEFAULT_MV_DURATION, MV_POSTER_URL, MV_URL } from '../core/constants';
 import { audioToMvTime } from '../core/pitchMath';
 
@@ -22,6 +22,7 @@ interface MvStageProps {
   onDurationReady?: (duration: number) => void;
   onVideoError?: () => void;
   onVideoPlaying?: () => void;
+  overlayNotice?: ReactNode;
 }
 
 /**
@@ -33,7 +34,7 @@ interface MvStageProps {
  * - 尾段视频先结束约 1.50 秒时保留最后可见帧，等待五轨尾音结束
  */
 export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
-  ({ onDurationReady, onVideoError, onVideoPlaying }, ref) => {
+  ({ onDurationReady, onVideoError, onVideoPlaying, overlayNotice }, ref) => {
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mvDurationRef = useRef<number>(DEFAULT_MV_DURATION);
@@ -43,6 +44,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
     const latestScrubTargetRef = useRef<number | null>(null);
     const lastScrubRequestedTargetRef = useRef<number | null>(null);
     const seekStartedAtRef = useRef<number>(0);
+    const lastBackdropDrawMsRef = useRef<number>(0);
 
     const wantsPlayingRef = useRef<boolean>(false);
     const playPendingRef = useRef<boolean>(false);
@@ -59,14 +61,18 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
       }
     };
 
-    const drawBlurredBackdrop = () => {
+    const drawBlurredBackdrop = (force = false) => {
       const video = videoRef.current;
       const canvas = bgCanvasRef.current;
       if (!video || !canvas || video.readyState < 2) return;
+      const nowMs = performance.now();
+      // 常规播放降频至 ~13fps，减少弱机 CPU/GPU 抢占
+      if (!force && nowMs - lastBackdropDrawMsRef.current < 75) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       try {
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        lastBackdropDrawMsRef.current = nowMs;
       } catch {
         // ignore transient frame read error
       }
@@ -167,16 +173,16 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         if (wantsPlayingRef.current && !holdLastFrameRef.current && video.paused) {
           requestPlay(video, false);
         }
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(true);
       };
 
       const handleLoadedData = () => {
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(true);
       };
 
       const handleSeeked = () => {
         seekStartedAtRef.current = 0;
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(true);
         const scrubTarget = latestScrubTargetRef.current;
         if (scrubTarget !== null) {
           const prevRequested = lastScrubRequestedTargetRef.current;
@@ -192,7 +198,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
 
       const handlePlaying = () => {
         onVideoPlaying?.();
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(true);
       };
 
       video.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -316,7 +322,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         } else if (!video.paused) {
           video.pause();
         }
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(true);
       },
 
       syncToAudioTime(audioTime: number, isPlaying: boolean, forceSeek = false) {
@@ -347,7 +353,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           } else {
             pendingSeekRef.current = mapped.time;
           }
-          drawBlurredBackdrop();
+          drawBlurredBackdrop(true);
           return;
         }
 
@@ -368,7 +374,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           } else {
             pendingSeekRef.current = mapped.time;
           }
-          drawBlurredBackdrop();
+          drawBlurredBackdrop(true);
           return;
         }
 
@@ -401,7 +407,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         if (
           forceSeek ||
           seekStalled ||
-          (video.readyState >= 2 && !video.seeking && absDrift > 0.14 && nowMs - lastSeekAtRef.current > 450)
+          (video.readyState >= 2 && !video.seeking && absDrift > 0.25 && nowMs - lastSeekAtRef.current > 1200)
         ) {
           video.playbackRate = 1;
           try {
@@ -411,15 +417,15 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           } catch {
             pendingSeekRef.current = mapped.time;
           }
-        } else if (absDrift > 0.03) {
-          // 轻柔微调视频速率追平音频时钟，避免弱网画面频繁跳帧
-          const adjust = drift > 0 ? -0.04 : absDrift > 0.1 ? 0.06 : 0.04;
-          video.playbackRate = 1 + adjust;
+        } else if (absDrift > 0.035) {
+          // 两档平滑微调视频速率追齐音频时钟，避免轻度抖动时频繁生拽画面倒退
+          const step = absDrift > 0.12 ? 0.08 : 0.04;
+          video.playbackRate = drift > 0 ? 1 - step : 1 + step;
         } else if (video.playbackRate !== 1) {
           video.playbackRate = 1;
         }
 
-        drawBlurredBackdrop();
+        drawBlurredBackdrop(false);
       },
 
       getCurrentMvTime() {
@@ -478,6 +484,7 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           disablePictureInPicture
           onError={() => onVideoError?.()}
         />
+        {overlayNotice}
       </div>
     );
   },

@@ -4,6 +4,7 @@ import {
   type AudioMetrics,
   type EngineLoadProgress,
   type EngineLoadStatus,
+  type StretchQualityProfile,
 } from './audio/FiveTrackEngine';
 import {
   DEFAULT_AUDIO_DURATION,
@@ -53,6 +54,8 @@ interface DebugApi {
     expressions: Record<MemberId, ExpressionKey>;
     blooms: Record<SliderId, number>;
     preloadedAvatarsCount: number;
+    qualityProfile: StretchQualityProfile;
+    activeStretchCount: number;
     audioMetrics: AudioMetrics;
   };
   setSliders: (partial: Partial<SliderValues>) => void;
@@ -122,12 +125,22 @@ export const App: React.FC = () => {
   const [duration, setDuration] = useState(DEFAULT_AUDIO_DURATION);
   const [sliders, setSliders] = useState<SliderValues>(createZeroSliderValues);
   const [preloadedCount, setPreloadedCount] = useState(0);
+  const [audioNotice, setAudioNotice] = useState<{
+    type: 'info' | 'warn';
+    text: string;
+    actionLabel?: string;
+  } | null>(null);
 
   const slidersRef = useRef<SliderValues>(sliders);
   const isPlayingRef = useRef<boolean>(false);
   const lastUiTimeUpdateRef = useRef<number>(0);
   const isScrubbingTimelineRef = useRef<boolean>(false);
   const lastAudioScrubMsRef = useRef<number>(0);
+  const healthPrevWallMsRef = useRef<number>(0);
+  const healthPrevAudioRef = useRef<number>(0);
+  const slowStreakRef = useRef<number>(0);
+  const suspendedSinceMsRef = useRef<number>(0);
+  const noticeTimerRef = useRef<number | null>(null);
 
   const teamOrientation = useTeamOrientation();
 
@@ -139,6 +152,25 @@ export const App: React.FC = () => {
     }
     return map;
   }, [effectiveSemitones]);
+
+  const resetHealthBaseline = useCallback(() => {
+    healthPrevWallMsRef.current = 0;
+    healthPrevAudioRef.current = 0;
+    slowStreakRef.current = 0;
+    suspendedSinceMsRef.current = 0;
+  }, []);
+
+  const showTimedInfoNotice = useCallback((text: string, durationMs = 4500) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setAudioNotice({ type: 'info', text });
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setAudioNotice((prev) => (prev?.type === 'info' ? null : prev));
+    }, durationMs);
+  }, []);
 
   const applySlidersImmediate = useCallback((next: SliderValues) => {
     slidersRef.current = next;
@@ -154,16 +186,101 @@ export const App: React.FC = () => {
       setIsPlaying(false);
       setIsReplaying(false);
       recorderRef.current.abortForPause();
+      resetHealthBaseline();
+      setAudioNotice(null);
       setCurrentTime(engine.getDuration());
       mvStageRef.current?.syncToAudioTime(engine.getDuration(), false, true);
     });
     engineRef.current = engine;
 
     return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
       void engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [resetHealthBaseline]);
+
+  // 播放期间的音频健康自检：过载自动切换轻载变调档，挂起/异常提供一键恢复
+  useEffect(() => {
+    if (!isPlaying || loadStatus !== 'ready') {
+      resetHealthBaseline();
+      return;
+    }
+    const id = window.setInterval(() => {
+      const engine = engineRef.current;
+      if (!engine || !engine.isPlaying() || isScrubbingTimelineRef.current || document.hidden) {
+        resetHealthBaseline();
+        return;
+      }
+      const nowMs = performance.now();
+      const ctxState = engine.getContextState();
+      if (ctxState !== 'running') {
+        if (suspendedSinceMsRef.current === 0) {
+          suspendedSinceMsRef.current = nowMs;
+        } else if (nowMs - suspendedSinceMsRef.current > 1200) {
+          setAudioNotice({
+            type: 'warn',
+            text: '音频被浏览器暂停，点击恢复声音',
+            actionLabel: '恢复声音',
+          });
+        }
+        healthPrevWallMsRef.current = 0;
+        return;
+      }
+      suspendedSinceMsRef.current = 0;
+
+      const audioT = engine.getHeardAudioTime();
+      if (healthPrevWallMsRef.current === 0) {
+        healthPrevWallMsRef.current = nowMs;
+        healthPrevAudioRef.current = audioT;
+        return;
+      }
+
+      const wallDelta = (nowMs - healthPrevWallMsRef.current) / 1000;
+      if (wallDelta < 1.4) return;
+      if (wallDelta > 3.5) {
+        healthPrevWallMsRef.current = nowMs;
+        healthPrevAudioRef.current = audioT;
+        slowStreakRef.current = 0;
+        return;
+      }
+
+      const audioDelta = audioT - healthPrevAudioRef.current;
+      healthPrevWallMsRef.current = nowMs;
+      healthPrevAudioRef.current = audioT;
+
+      const rate = audioDelta / wallDelta;
+      if (rate < 0.8) {
+        slowStreakRef.current += 1;
+      } else {
+        slowStreakRef.current = 0;
+        setAudioNotice((prev) => (prev?.type === 'warn' ? null : prev));
+      }
+
+      if (slowStreakRef.current >= 2) {
+        if (engine.getQualityProfile() === 'balanced') {
+          slowStreakRef.current = 0;
+          healthPrevWallMsRef.current = 0;
+          void engine.downgradeQualityProfile().then((changed) => {
+            if (changed) {
+              showTimedInfoNotice('检测到当前设备音频负载较高，已自动切换轻载变调模式');
+            }
+          });
+        } else if (rate < 0.72 || audioDelta < 0.05) {
+          setAudioNotice({
+            type: 'warn',
+            text: '设备音频输出似乎异常（可能静音或声卡占用）',
+            actionLabel: '尝试恢复',
+          });
+        }
+      }
+    }, 800);
+
+    return () => window.clearInterval(id);
+  }, [isPlaying, loadStatus, resetHealthBaseline, showTimedInfoNotice]);
 
   // 预加载全部 35 张角色表情头像，确保拖动切图零闪烁、零破图
   useEffect(() => {
@@ -239,18 +356,20 @@ export const App: React.FC = () => {
         engine.setEffectiveSemitones(computeEffectiveSemitones(slidersRef.current));
 
         const audioT = engine.getHeardAudioTime();
+        resetHealthBaseline();
         isPlayingRef.current = true;
         setIsPlaying(true);
         setCurrentTime(audioT);
         mvStageRef.current?.syncToAudioTime(audioT, true, true);
       } catch (err) {
+        resetHealthBaseline();
         isPlayingRef.current = false;
         setIsPlaying(false);
         setLoadStatus('error');
         setErrorMessage(err instanceof Error ? err.message : '音频加载失败，请重试');
       }
     },
-    [],
+    [resetHealthBaseline],
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -262,6 +381,8 @@ export const App: React.FC = () => {
       recorderRef.current.abortForPause();
       setIsReplaying(false);
       engine.pause();
+      resetHealthBaseline();
+      setAudioNotice(null);
       isPlayingRef.current = false;
       setIsPlaying(false);
       setCurrentTime(t);
@@ -272,7 +393,23 @@ export const App: React.FC = () => {
       mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay();
     }
-  }, [ensureLoadedAndPlay]);
+  }, [ensureLoadedAndPlay, resetHealthBaseline]);
+
+  const handleRecoverAudio = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    engine.unlockSync();
+    engine.ensureRunning();
+    if (engine.isPlaying()) {
+      engine.seek(engine.getHeardAudioTime());
+    }
+    resetHealthBaseline();
+    setAudioNotice(null);
+  }, [resetHealthBaseline]);
 
   const handleRetryLoad = useCallback(() => {
     engineRef.current?.unlockSync();
@@ -285,6 +422,7 @@ export const App: React.FC = () => {
       const engine = engineRef.current;
       const clamped = Math.max(0, Math.min(duration, targetAudioTime));
       isScrubbingTimelineRef.current = true;
+      resetHealthBaseline();
 
       // 回放中手动拖拽进度：退出自动轨迹，保留滑块与原历史
       if (recorderRef.current.isReplaying()) {
@@ -306,12 +444,13 @@ export const App: React.FC = () => {
       mvStageRef.current?.scrubToAudioTime(clamped, playing);
       setCurrentTime(clamped);
     },
-    [duration],
+    [duration, resetHealthBaseline],
   );
 
   const handleSeekCommit = useCallback(
     (targetAudioTime: number) => {
       isScrubbingTimelineRef.current = false;
+      resetHealthBaseline();
       const engine = engineRef.current;
       const clamped = Math.max(0, Math.min(duration, targetAudioTime));
 
@@ -332,13 +471,14 @@ export const App: React.FC = () => {
       mvStageRef.current?.commitSeekToAudioTime(clamped, playing);
       setCurrentTime(clamped);
     },
-    [duration],
+    [duration, resetHealthBaseline],
   );
 
   const handleReplayLast = useCallback(() => {
     const started = recorderRef.current.startReplay();
     if (!started) return;
 
+    resetHealthBaseline();
     applySlidersImmediate(started.initialValues);
     setIsReplaying(true);
 
@@ -362,7 +502,7 @@ export const App: React.FC = () => {
       void ensureLoadedAndPlay(started.startAudioTime);
     }
     setCurrentTime(started.startAudioTime);
-  }, [applySlidersImmediate, ensureLoadedAndPlay]);
+  }, [applySlidersImmediate, ensureLoadedAndPlay, resetHealthBaseline]);
 
   const handleSliderDragStart = useCallback(
     (pointerId: number, sliderId: SliderId, value: number) => {
@@ -468,6 +608,8 @@ export const App: React.FC = () => {
           expressions: exprs,
           blooms,
           preloadedAvatarsCount: preloadedCount,
+          qualityProfile: engine ? engine.getQualityProfile() : 'balanced',
+          activeStretchCount: engine ? engine.getActiveStretchCount() : 0,
           audioMetrics: engine
             ? engine.getAudioMetrics()
             : {
@@ -479,6 +621,8 @@ export const App: React.FC = () => {
                 sampleRate: 48000,
                 outputLatencySec: 0,
                 workletLatencySec: 0,
+                qualityProfile: 'balanced',
+                activeStretchCount: 0,
               },
         };
       },
@@ -558,6 +702,30 @@ export const App: React.FC = () => {
               setLoadStatus('error');
               setErrorMessage('MV 视频加载失败，请检查本地服务后重试');
             }}
+            overlayNotice={
+              audioNotice ? (
+                <div
+                  className={`audio-health-pill is-${audioNotice.type}`}
+                  role="status"
+                  aria-live="polite"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span className="audio-health-text">{audioNotice.text}</span>
+                  {audioNotice.actionLabel && (
+                    <button
+                      type="button"
+                      className="audio-health-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRecoverAudio();
+                      }}
+                    >
+                      {audioNotice.actionLabel}
+                    </button>
+                  )}
+                </div>
+              ) : null
+            }
           />
           <ControlBar
             isPlaying={isPlaying}
