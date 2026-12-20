@@ -17,6 +17,7 @@ export interface MvStageHandle {
 interface MvStageProps {
   onDurationReady?: (duration: number) => void;
   onVideoError?: () => void;
+  onVideoPlaying?: () => void;
 }
 
 /**
@@ -28,7 +29,7 @@ interface MvStageProps {
  * - 尾段视频先结束约 1.50 秒时保留最后可见帧，等待五轨尾音结束
  */
 export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
-  ({ onDurationReady, onVideoError }, ref) => {
+  ({ onDurationReady, onVideoError, onVideoPlaying }, ref) => {
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const mvDurationRef = useRef<number>(DEFAULT_MV_DURATION);
@@ -79,6 +80,8 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           .then(() => {
             if (pauseIfCancelled && !wantsPlayingRef.current && !video.paused) {
               video.pause();
+            } else {
+              onVideoPlaying?.();
             }
           })
           .catch(() => {
@@ -89,6 +92,9 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           });
       } else {
         playPendingRef.current = false;
+        if (!pauseIfCancelled || wantsPlayingRef.current) {
+          onVideoPlaying?.();
+        }
       }
     };
 
@@ -146,18 +152,25 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         drawBlurredBackdrop();
       };
 
+      const handlePlaying = () => {
+        onVideoPlaying?.();
+        drawBlurredBackdrop();
+      };
+
       video.addEventListener('loadedmetadata', handleLoadedMetadata);
       video.addEventListener('canplay', handleCanPlay);
       video.addEventListener('loadeddata', handleLoadedData);
       video.addEventListener('seeked', handleSeeked);
+      video.addEventListener('playing', handlePlaying);
 
       return () => {
         video.removeEventListener('loadedmetadata', handleLoadedMetadata);
         video.removeEventListener('canplay', handleCanPlay);
         video.removeEventListener('loadeddata', handleLoadedData);
         video.removeEventListener('seeked', handleSeeked);
+        video.removeEventListener('playing', handlePlaying);
       };
-    }, [onDurationReady]);
+    }, [onDurationReady, onVideoPlaying]);
 
     const unlockFromGesture = () => {
       const video = videoRef.current;
@@ -297,8 +310,11 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
         aria-label="春日影 MV 画面"
         onClick={() => {
           // 若音频在播放但视频因系统限制被暂停，点一下画面即可手动唤醒
-          if (wantsPlayingRef.current && videoRef.current?.paused) {
-            unlockFromGesture();
+          if (wantsPlayingRef.current) {
+            onVideoPlaying?.();
+            if (videoRef.current?.paused) {
+              unlockFromGesture();
+            }
           }
         }}
       >

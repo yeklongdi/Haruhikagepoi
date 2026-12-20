@@ -263,13 +263,15 @@ export const App: React.FC = () => {
       setCurrentTime(t);
       mvStageRef.current?.syncToAudioTime(t, false, true);
     } else {
-      // 在用户点击同步上下文内立刻解锁 MV 视频流（兼容 iOS WebKit）
+      // 严格先在用户点击同步上下文内解锁 AudioContext 与 iOS Playback 会话，再解锁 MV 视频流
+      engine.unlockSync();
       mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay();
     }
   }, [ensureLoadedAndPlay]);
 
   const handleRetryLoad = useCallback(() => {
+    engineRef.current?.unlockSync();
     mvStageRef.current?.unlockFromGesture();
     void ensureLoadedAndPlay();
   }, [ensureLoadedAndPlay]);
@@ -304,15 +306,18 @@ export const App: React.FC = () => {
     if (!engine) return;
 
     if (engine.getLoadStatus() !== 'ready') {
+      engine.unlockSync();
       mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay(started.startAudioTime);
       return;
     }
 
     if (engine.isPlaying()) {
+      engine.ensureRunning();
       engine.seek(started.startAudioTime);
       mvStageRef.current?.syncToAudioTime(started.startAudioTime, true, true);
     } else {
+      engine.unlockSync();
       mvStageRef.current?.unlockFromGesture();
       void ensureLoadedAndPlay(started.startAudioTime);
     }
@@ -322,6 +327,9 @@ export const App: React.FC = () => {
   const handleSliderDragStart = useCallback(
     (pointerId: number, sliderId: SliderId, value: number) => {
       const engine = engineRef.current;
+      if (engine?.isPlaying()) {
+        engine.ensureRunning();
+      }
       const audioT = engine ? engine.getHeardAudioTime() : currentTime;
       const playing = engine ? engine.isPlaying() : isPlayingRef.current;
 
@@ -347,6 +355,9 @@ export const App: React.FC = () => {
   const handleSliderDragMove = useCallback(
     (pointerId: number, sliderId: SliderId, value: number) => {
       const engine = engineRef.current;
+      if (engine?.isPlaying()) {
+        engine.ensureRunning();
+      }
       const audioT = engine ? engine.getHeardAudioTime() : currentTime;
       const next: SliderValues = { ...slidersRef.current, [sliderId]: value };
       applySlidersImmediate(next);
@@ -358,6 +369,9 @@ export const App: React.FC = () => {
   const handleSliderDragEnd = useCallback(
     (pointerId: number, sliderId: SliderId, value: number) => {
       const engine = engineRef.current;
+      if (engine?.isPlaying()) {
+        engine.ensureRunning();
+      }
       const audioT = engine ? engine.getHeardAudioTime() : currentTime;
       const next: SliderValues = { ...slidersRef.current, [sliderId]: value };
       applySlidersImmediate(next);
@@ -499,6 +513,7 @@ export const App: React.FC = () => {
         <div className="media-column">
           <MvStage
             ref={mvStageRef}
+            onVideoPlaying={() => engineRef.current?.ensureRunning()}
             onVideoError={() => {
               setLoadStatus('error');
               setErrorMessage('MV 视频加载失败，请检查本地服务后重试');

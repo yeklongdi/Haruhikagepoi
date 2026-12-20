@@ -35,10 +35,28 @@ interface StretchNode extends AudioWorkletNode {
   schedule(options: StretchScheduleOptions): Promise<unknown>;
 }
 
-type SignalsmithStretchFactory = (
+type SignalsmithStretchFactory = ((
   audioContext: AudioContext,
   options?: AudioWorkletNodeOptions,
-) => Promise<StretchNode>;
+) => Promise<StretchNode>) & {
+  moduleUrl?: string;
+};
+
+/** 0.1 秒纯数字零采样 WAV，用于在 iOS Safari/Chrome(WKWebView) 中锁定 Playback 会话并绕开静音拨片 */
+const SILENT_KEEPALIVE_WAV =
+  'data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+function setIosPlaybackAudioSession(): void {
+  if (typeof navigator === 'undefined') return;
+  const nav = navigator as Navigator & { audioSession?: { type: string } };
+  if (nav.audioSession && nav.audioSession.type !== 'playback') {
+    try {
+      nav.audioSession.type = 'playback';
+    } catch {
+      // ignore unsupported or restricted browsers
+    }
+  }
+}
 
 export type EngineLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -81,6 +99,8 @@ async function loadSignalsmithFactory(): Promise<SignalsmithStretchFactory> {
   if (typeof mod?.default !== 'function') {
     throw new Error('音频变调处理器加载失败：SignalsmithStretch 导出异常');
   }
+  // 使用真实同源 HTTPS 模块 URL 注册 AudioWorklet，避免 iOS Chrome(WKWebView) 对 blob: URL 的限制
+  mod.default.moduleUrl = SIGNALSMITH_VENDOR_URL;
   return mod.default;
 }
 
@@ -104,6 +124,8 @@ export class FiveTrackEngine {
   private analyser: AnalyserNode | null = null;
   private fftData: Float32Array<ArrayBuffer> | null = null;
   private timeData: Float32Array<ArrayBuffer> | null = null;
+  private keepAliveAudio: HTMLAudioElement | null = null;
+  private audioUnlockedBufferPlayed = false;
 
   private loadStatus: EngineLoadStatus = 'idle';
   private loadPromise: Promise<void> | null = null;
@@ -174,12 +196,62 @@ export class FiveTrackEngine {
     return false;
   }
 
+  private ensureKeepAliveAudio(): HTMLAudioElement | null {
+    if (typeof Audio === 'undefined') return null;
+    if (!this.keepAliveAudio) {
+      const el = new Audio(SILENT_KEEPALIVE_WAV);
+      el.loop = true;
+      el.preload = 'auto';
+      el.volume = 1;
+      // 绝不设 muted：需要非静音纯零音频流让 iOS 切换 AVAudioSession 至 Playback（绕开静音拨片与防止 <video> 抢占）
+      el.muted = false;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      this.keepAliveAudio = el;
+    }
+    return this.keepAliveAudio;
+  }
+
+  private startKeepAlive(): void {
+    const el = this.ensureKeepAliveAudio();
+    if (!el || !el.paused) return;
+    void el.play().catch(() => {
+      // ignore if outside gesture
+    });
+  }
+
+  private stopKeepAlive(): void {
+    if (!this.keepAliveAudio || this.keepAliveAudio.paused) return;
+    try {
+      this.keepAliveAudio.pause();
+    } catch {
+      // ignore
+    }
+  }
+
   private ensureContext(): AudioContext {
+    setIosPlaybackAudioSession();
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      try {
+        this.ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      } catch {
+        // 兼容极少数拒绝自定义 sampleRate 的移动 WebView
+        this.ctx = new AudioCtx();
+      }
+
+      this.ctx.addEventListener('statechange', () => {
+        if (!this.ctx) return;
+        const st = this.ctx.state as string;
+        if (this.isPlayingState && st !== 'running' && st !== 'closed') {
+          setIosPlaybackAudioSession();
+          void this.ctx.resume().catch(() => {
+            // ignore
+          });
+        }
+      });
 
       this.masterMixGain = this.ctx.createGain();
       this.masterMixGain.gain.value = MASTER_MIX_GAIN;
@@ -208,11 +280,61 @@ export class FiveTrackEngine {
     return this.ctx;
   }
 
-  async unlock(): Promise<void> {
+  /**
+   * 必须在用户点击的同步调用栈内、任何 await 与 <video>.play() 之前执行：
+   * 1) 声明 playback audioSession
+   * 2) 创建并唤醒 AudioContext（播放 1 采样点纯零 buffer）
+   * 3) 启动全零 WAV <audio> 保活，防止 iOS 静音拨片和 <video> 打断 Web Audio
+   */
+  unlockSync(): void {
+    setIosPlaybackAudioSession();
     const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') {
+    if (!this.audioUnlockedBufferPlayed) {
+      try {
+        const silentBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+        const src = ctx.createBufferSource();
+        src.buffer = silentBuf;
+        src.connect(ctx.destination);
+        src.start(0);
+        this.audioUnlockedBufferPlayed = true;
+      } catch {
+        // ignore
+      }
+    }
+    const st = ctx.state as string;
+    if (st !== 'running' && st !== 'closed') {
+      void ctx.resume().catch(() => {
+        // ignore
+      });
+    }
+    this.startKeepAlive();
+  }
+
+  /**
+   * 在 <video>.play() 后或交互中确保 AudioContext 未处于 suspended / iOS interrupted
+   */
+  ensureRunning(): void {
+    if (!this.ctx) return;
+    setIosPlaybackAudioSession();
+    const st = this.ctx.state as string;
+    if (st !== 'running' && st !== 'closed') {
+      void this.ctx.resume().catch(() => {
+        // ignore
+      });
+    }
+    if (this.isPlayingState) {
+      this.startKeepAlive();
+    }
+  }
+
+  async unlock(): Promise<void> {
+    setIosPlaybackAudioSession();
+    const ctx = this.ensureContext();
+    const st = ctx.state as string;
+    if (st !== 'running' && st !== 'closed') {
       await ctx.resume();
     }
+    this.startKeepAlive();
   }
 
   async load(onProgress?: (progress: EngineLoadProgress) => void): Promise<void> {
@@ -368,20 +490,27 @@ export class FiveTrackEngine {
     if (!ctx || this.tracks.size !== MEMBER_IDS.length) return;
 
     const clampedPos = clamp(posSec, 0, this.duration);
+    const hasActiveSource = Array.from(this.tracks.values()).some((e) => e.activeSource !== null);
     const now = ctx.currentTime;
     const stopOldAt = now + 0.015;
-    const startAt = now + 0.032;
+    const startAt = hasActiveSource ? now + 0.032 : now + 0.025;
 
     if (this.fadeGain) {
       const g = this.fadeGain.gain;
       g.cancelScheduledValues(now);
-      g.setValueAtTime(Math.max(0.0001, g.value), now);
-      g.linearRampToValueAtTime(0.0001, stopOldAt);
-      g.setValueAtTime(0.0001, Math.max(stopOldAt, startAt - 0.002));
+      if (hasActiveSource) {
+        g.setValueAtTime(Math.max(0.0001, g.value), now);
+        g.linearRampToValueAtTime(0.0001, stopOldAt);
+        g.setValueAtTime(0.0001, Math.max(stopOldAt, startAt - 0.002));
+      } else {
+        g.setValueAtTime(0.0001, now);
+      }
       g.linearRampToValueAtTime(1.0, startAt + 0.02);
     }
 
-    this.stopActiveSources(stopOldAt);
+    if (hasActiveSource) {
+      this.stopActiveSources(stopOldAt);
+    }
 
     for (const id of MEMBER_IDS) {
       const entry = this.tracks.get(id);
@@ -416,6 +545,7 @@ export class FiveTrackEngine {
     this.pausedAt = clampedPos;
     this.isPlayingState = true;
     this.endedFired = false;
+    this.startKeepAlive();
   }
 
   async play(fromAudioTime?: number): Promise<void> {
@@ -468,6 +598,7 @@ export class FiveTrackEngine {
     } else {
       this.stopActiveSources();
     }
+    this.stopKeepAlive();
   }
 
   seek(targetAudioTime: number): void {
@@ -557,6 +688,7 @@ export class FiveTrackEngine {
           active: false,
         });
       }
+      this.stopKeepAlive();
       this.onEndedCallback?.();
     }
 
@@ -635,6 +767,11 @@ export class FiveTrackEngine {
       this.pendingScheduleTimer = null;
     }
     this.isPlayingState = false;
+    this.stopKeepAlive();
+    if (this.keepAliveAudio) {
+      this.keepAliveAudio.src = '';
+      this.keepAliveAudio = null;
+    }
     await this.clearTracks();
     if (this.ctx) {
       try {
