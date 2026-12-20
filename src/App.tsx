@@ -136,6 +136,7 @@ export const App: React.FC = () => {
   const lastUiTimeUpdateRef = useRef<number>(0);
   const isScrubbingTimelineRef = useRef<boolean>(false);
   const lastAudioScrubMsRef = useRef<number>(0);
+  const lastScrubEventMsRef = useRef<number>(0);
   const healthPrevWallMsRef = useRef<number>(0);
   const healthPrevAudioRef = useRef<number>(0);
   const slowStreakRef = useRef<number>(0);
@@ -321,6 +322,11 @@ export const App: React.FC = () => {
           }
         }
 
+        // 看门狗：防止极端移动端浏览器丢 pointerup 导致 isScrubbingTimelineRef 卡死永久屏蔽 MV 同步
+        if (isScrubbingTimelineRef.current && nowMs - lastScrubEventMsRef.current > 2500) {
+          isScrubbingTimelineRef.current = false;
+        }
+
         if (!isScrubbingTimelineRef.current) {
           mvStageRef.current?.syncToAudioTime(audioT, playing, false);
 
@@ -411,6 +417,15 @@ export const App: React.FC = () => {
     setAudioNotice(null);
   }, [resetHealthBaseline]);
 
+  const handleVideoPlaying = useCallback(() => {
+    engineRef.current?.ensureRunning();
+  }, []);
+
+  const handleVideoError = useCallback(() => {
+    setLoadStatus('error');
+    setErrorMessage('MV 视频加载失败，请检查本地服务后重试');
+  }, []);
+
   const handleRetryLoad = useCallback(() => {
     engineRef.current?.unlockSync();
     mvStageRef.current?.unlockFromGesture();
@@ -422,6 +437,7 @@ export const App: React.FC = () => {
       const engine = engineRef.current;
       const clamped = Math.max(0, Math.min(duration, targetAudioTime));
       isScrubbingTimelineRef.current = true;
+      lastScrubEventMsRef.current = performance.now();
       resetHealthBaseline();
 
       // 回放中手动拖拽进度：退出自动轨迹，保留滑块与原历史
@@ -697,11 +713,8 @@ export const App: React.FC = () => {
         <div className="media-column">
           <MvStage
             ref={mvStageRef}
-            onVideoPlaying={() => engineRef.current?.ensureRunning()}
-            onVideoError={() => {
-              setLoadStatus('error');
-              setErrorMessage('MV 视频加载失败，请检查本地服务后重试');
-            }}
+            onVideoPlaying={handleVideoPlaying}
+            onVideoError={handleVideoError}
             overlayNotice={
               audioNotice ? (
                 <div

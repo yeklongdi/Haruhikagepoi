@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CHORUS_MARKERS } from '../core/constants';
 import { clamp, formatTime } from '../core/pitchMath';
 
@@ -34,49 +34,113 @@ export const ControlBar: React.FC<ControlBarProps> = ({
   const [draggingTime, setDraggingTime] = useState<number | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const lastDragTimeRef = useRef<number>(0);
+  const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
 
   const safeDuration = duration > 0 ? duration : 257.514333;
   const shownTime = draggingTime !== null ? draggingTime : currentTime;
   const progressPct = clamp((shownTime / safeDuration) * 100, 0, 100);
+
+  const safeDurationRef = useRef<number>(safeDuration);
+  safeDurationRef.current = safeDuration;
+  const onSeekPreviewRef = useRef(onSeekPreview);
+  onSeekPreviewRef.current = onSeekPreview;
+  const onSeekCommitRef = useRef(onSeekCommit);
+  onSeekCommitRef.current = onSeekCommit;
 
   const clientXToTime = (clientX: number): number => {
     const el = barRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-    return ratio * safeDuration;
+    return ratio * safeDurationRef.current;
+  };
+
+  useEffect(() => {
+    return () => {
+      cleanupWindowListenersRef.current?.();
+      cleanupWindowListenersRef.current = null;
+    };
+  }, []);
+
+  const endActiveDrag = (finalT: number, pointerId?: number) => {
+    if (activePointerIdRef.current === null) return;
+    if (typeof pointerId === 'number' && activePointerIdRef.current !== pointerId) return;
+    const capturedId = activePointerIdRef.current;
+    activePointerIdRef.current = null;
+    cleanupWindowListenersRef.current?.();
+    cleanupWindowListenersRef.current = null;
+    setDraggingTime(null);
+    const barEl = barRef.current;
+    if (barEl) {
+      try {
+        if (barEl.hasPointerCapture(capturedId)) {
+          barEl.releasePointerCapture(capturedId);
+        }
+      } catch {
+        // ignore iOS WebKit capture release errors
+      }
+    }
+    onSeekCommitRef.current(finalT);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     // 忽略直接点在副歌文字按钮上的事件
     if ((e.target as HTMLElement).closest('.chorus-marker-btn')) return;
     e.preventDefault();
-    activePointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const t = clientXToTime(e.clientX);
-    lastDragTimeRef.current = t;
-    setDraggingTime(t);
-    onSeekPreview(t);
-  };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
-    e.preventDefault();
-    const t = clientXToTime(e.clientX);
-    lastDragTimeRef.current = t;
-    setDraggingTime(t);
-    onSeekPreview(t);
-  };
-
-  const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
-    const finalT = e.type === 'pointerup' ? clientXToTime(e.clientX) : lastDragTimeRef.current;
-    activePointerIdRef.current = null;
-    setDraggingTime(null);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    // 若上一次拖拽异常未释放，先清理
+    if (activePointerIdRef.current !== null) {
+      cleanupWindowListenersRef.current?.();
+      cleanupWindowListenersRef.current = null;
     }
-    onSeekCommit(finalT);
+
+    const pointerId = e.pointerId;
+    activePointerIdRef.current = pointerId;
+    try {
+      e.currentTarget.setPointerCapture(pointerId);
+    } catch {
+      // iOS 部分版本在特定手势下可能抛出 NotFoundError，依赖 window 监听兜底
+    }
+
+    const onWindowMove = (ev: PointerEvent) => {
+      if (activePointerIdRef.current !== ev.pointerId) return;
+      ev.preventDefault();
+      const t = clientXToTime(ev.clientX);
+      lastDragTimeRef.current = t;
+      setDraggingTime(t);
+      onSeekPreviewRef.current(t);
+    };
+
+    const onWindowUp = (ev: PointerEvent) => {
+      if (activePointerIdRef.current !== ev.pointerId) return;
+      const finalT = clientXToTime(ev.clientX);
+      endActiveDrag(finalT, ev.pointerId);
+    };
+
+    const onWindowCancel = (ev: PointerEvent) => {
+      if (activePointerIdRef.current !== ev.pointerId) return;
+      endActiveDrag(lastDragTimeRef.current, ev.pointerId);
+    };
+
+    const onWindowBlur = () => {
+      endActiveDrag(lastDragTimeRef.current);
+    };
+
+    window.addEventListener('pointermove', onWindowMove, { passive: false });
+    window.addEventListener('pointerup', onWindowUp);
+    window.addEventListener('pointercancel', onWindowCancel);
+    window.addEventListener('blur', onWindowBlur);
+    cleanupWindowListenersRef.current = () => {
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', onWindowUp);
+      window.removeEventListener('pointercancel', onWindowCancel);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+
+    const t = clientXToTime(e.clientX);
+    lastDragTimeRef.current = t;
+    setDraggingTime(t);
+    onSeekPreviewRef.current(t);
   };
 
   return (
@@ -121,10 +185,6 @@ export const ControlBar: React.FC<ControlBarProps> = ({
         ref={barRef}
         className="timeline-wrap"
         onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={finishDrag}
-        onPointerCancel={finishDrag}
-        onLostPointerCapture={finishDrag}
         role="slider"
         aria-label="播放进度条"
         aria-valuemin={0}
