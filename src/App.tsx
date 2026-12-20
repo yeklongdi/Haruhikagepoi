@@ -126,6 +126,8 @@ export const App: React.FC = () => {
   const slidersRef = useRef<SliderValues>(sliders);
   const isPlayingRef = useRef<boolean>(false);
   const lastUiTimeUpdateRef = useRef<number>(0);
+  const isScrubbingTimelineRef = useRef<boolean>(false);
+  const lastAudioScrubMsRef = useRef<number>(0);
 
   const teamOrientation = useTeamOrientation();
 
@@ -202,11 +204,13 @@ export const App: React.FC = () => {
           }
         }
 
-        mvStageRef.current?.syncToAudioTime(audioT, playing, false);
+        if (!isScrubbingTimelineRef.current) {
+          mvStageRef.current?.syncToAudioTime(audioT, playing, false);
 
-        if (playing && nowMs - lastUiTimeUpdateRef.current >= 50) {
-          lastUiTimeUpdateRef.current = nowMs;
-          setCurrentTime(audioT);
+          if (playing && nowMs - lastUiTimeUpdateRef.current >= 50) {
+            lastUiTimeUpdateRef.current = nowMs;
+            setCurrentTime(audioT);
+          }
         }
       }
       rafId = window.requestAnimationFrame(tick);
@@ -276,24 +280,60 @@ export const App: React.FC = () => {
     void ensureLoadedAndPlay();
   }, [ensureLoadedAndPlay]);
 
-  const handleSeek = useCallback((targetAudioTime: number) => {
-    const engine = engineRef.current;
-    const clamped = Math.max(0, Math.min(duration, targetAudioTime));
+  const handleSeekPreview = useCallback(
+    (targetAudioTime: number) => {
+      const engine = engineRef.current;
+      const clamped = Math.max(0, Math.min(duration, targetAudioTime));
+      isScrubbingTimelineRef.current = true;
 
-    // 回放中手动跳转进度或点副歌：退出自动轨迹，保留滑块与原历史
-    if (recorderRef.current.isReplaying()) {
-      recorderRef.current.cancelReplay();
-      setIsReplaying(false);
-    }
+      // 回放中手动拖拽进度：退出自动轨迹，保留滑块与原历史
+      if (recorderRef.current.isReplaying()) {
+        recorderRef.current.cancelReplay();
+        setIsReplaying(false);
+      }
 
-    if (engine) {
-      engine.seek(clamped);
-      mvStageRef.current?.syncToAudioTime(clamped, engine.isPlaying(), true);
-    } else {
-      mvStageRef.current?.syncToAudioTime(clamped, false, true);
-    }
-    setCurrentTime(clamped);
-  }, [duration]);
+      const playing = engine?.isPlaying() ?? false;
+      if (engine) {
+        if (playing) {
+          engine.ensureRunning();
+        }
+        const nowMs = performance.now();
+        if (nowMs - lastAudioScrubMsRef.current >= 90) {
+          lastAudioScrubMsRef.current = nowMs;
+          engine.seek(clamped);
+        }
+      }
+      mvStageRef.current?.scrubToAudioTime(clamped, playing);
+      setCurrentTime(clamped);
+    },
+    [duration],
+  );
+
+  const handleSeekCommit = useCallback(
+    (targetAudioTime: number) => {
+      isScrubbingTimelineRef.current = false;
+      const engine = engineRef.current;
+      const clamped = Math.max(0, Math.min(duration, targetAudioTime));
+
+      // 回放中手动跳转进度或点副歌：退出自动轨迹，保留滑块与原历史
+      if (recorderRef.current.isReplaying()) {
+        recorderRef.current.cancelReplay();
+        setIsReplaying(false);
+      }
+
+      const playing = engine?.isPlaying() ?? false;
+      if (engine) {
+        if (playing) {
+          engine.ensureRunning();
+        }
+        engine.seek(clamped);
+        lastAudioScrubMsRef.current = performance.now();
+      }
+      mvStageRef.current?.commitSeekToAudioTime(clamped, playing);
+      setCurrentTime(clamped);
+    },
+    [duration],
+  );
 
   const handleReplayLast = useCallback(() => {
     const started = recorderRef.current.startReplay();
@@ -445,7 +485,7 @@ export const App: React.FC = () => {
       setSliders: (partial) => {
         applySlidersImmediate({ ...slidersRef.current, ...partial });
       },
-      seek: (audioTime) => handleSeek(audioTime),
+      seek: (audioTime) => handleSeekCommit(audioTime),
       play: (fromAudioTime) => ensureLoadedAndPlay(fromAudioTime),
       pause: () => {
         const engine = engineRef.current;
@@ -503,7 +543,7 @@ export const App: React.FC = () => {
     duration,
     ensureLoadedAndPlay,
     handleReplayLast,
-    handleSeek,
+    handleSeekCommit,
     preloadedCount,
   ]);
 
@@ -528,7 +568,8 @@ export const App: React.FC = () => {
             duration={duration}
             onTogglePlay={handleTogglePlay}
             onReplayLast={handleReplayLast}
-            onSeek={handleSeek}
+            onSeekPreview={handleSeekPreview}
+            onSeekCommit={handleSeekCommit}
           />
         </div>
 

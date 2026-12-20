@@ -11,7 +11,8 @@ interface ControlBarProps {
   duration: number;
   onTogglePlay: () => void;
   onReplayLast: () => void;
-  onSeek: (targetAudioTime: number) => void;
+  onSeekPreview: (targetAudioTime: number) => void;
+  onSeekCommit: (targetAudioTime: number) => void;
 }
 
 /**
@@ -26,11 +27,13 @@ export const ControlBar: React.FC<ControlBarProps> = ({
   duration,
   onTogglePlay,
   onReplayLast,
-  onSeek,
+  onSeekPreview,
+  onSeekCommit,
 }) => {
   const barRef = useRef<HTMLDivElement | null>(null);
   const [draggingTime, setDraggingTime] = useState<number | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
+  const lastDragTimeRef = useRef<number>(0);
 
   const safeDuration = duration > 0 ? duration : 257.514333;
   const shownTime = draggingTime !== null ? draggingTime : currentTime;
@@ -51,24 +54,29 @@ export const ControlBar: React.FC<ControlBarProps> = ({
     activePointerIdRef.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
     const t = clientXToTime(e.clientX);
+    lastDragTimeRef.current = t;
     setDraggingTime(t);
-    onSeek(t);
+    onSeekPreview(t);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
+    e.preventDefault();
     const t = clientXToTime(e.clientX);
+    lastDragTimeRef.current = t;
     setDraggingTime(t);
-    onSeek(t);
+    onSeekPreview(t);
   };
 
   const finishDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
+    const finalT = e.type === 'pointerup' ? clientXToTime(e.clientX) : lastDragTimeRef.current;
     activePointerIdRef.current = null;
     setDraggingTime(null);
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    onSeekCommit(finalT);
   };
 
   return (
@@ -135,7 +143,7 @@ export const ControlBar: React.FC<ControlBarProps> = ({
                 data-chorus-id={marker.id}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSeek(marker.audioTime);
+                  onSeekCommit(marker.audioTime);
                 }}
                 title={`跳转到${marker.label}（${formatTime(marker.audioTime)}）`}
               >

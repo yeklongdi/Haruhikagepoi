@@ -7,6 +7,10 @@ export interface MvStageHandle {
   unlockFromGesture(): void;
   /** 根据当前五轨真实听到的音频时间同步 MV 画面 */
   syncToAudioTime(audioTime: number, isPlaying: boolean, forceSeek?: boolean): void;
+  /** 拖拽进度条期间的节流预览定位（避免高频写 currentTime 淹没 iOS WebKit 解码/网络请求） */
+  scrubToAudioTime(audioTime: number, isPlaying: boolean): void;
+  /** 松手或点击副歌标记时的精确提交定位 */
+  commitSeekToAudioTime(audioTime: number, isPlaying: boolean): void;
   getCurrentMvTime(): number;
   getMvDuration(): number;
   isHoldingLastFrame(): boolean;
@@ -35,6 +39,10 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
     const mvDurationRef = useRef<number>(DEFAULT_MV_DURATION);
     const holdLastFrameRef = useRef<boolean>(false);
     const lastSeekAtRef = useRef<number>(0);
+    const lastScrubSeekAtRef = useRef<number>(0);
+    const latestScrubTargetRef = useRef<number | null>(null);
+    const lastScrubRequestedTargetRef = useRef<number | null>(null);
+    const seekStartedAtRef = useRef<number>(0);
 
     const wantsPlayingRef = useRef<boolean>(false);
     const playPendingRef = useRef<boolean>(false);
@@ -98,14 +106,32 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
       }
     };
 
+    const performPreviewSeek = (video: HTMLVideoElement, target: number, nowMs: number) => {
+      try {
+        const fastVideo = video as HTMLVideoElement & { fastSeek?: (t: number) => void };
+        if (typeof fastVideo.fastSeek === 'function') {
+          fastVideo.fastSeek(target);
+        } else {
+          video.currentTime = target;
+        }
+        lastScrubSeekAtRef.current = nowMs;
+        lastScrubRequestedTargetRef.current = target;
+        seekStartedAtRef.current = nowMs;
+      } catch {
+        pendingSeekRef.current = target;
+      }
+    };
+
     const applyPendingSeek = (video: HTMLVideoElement) => {
       if (pendingSeekRef.current === null || video.readyState < 1) return;
       const target = pendingSeekRef.current;
       pendingSeekRef.current = null;
       if (Math.abs(video.currentTime - target) > 0.04) {
         try {
+          const nowMs = performance.now();
           video.currentTime = target;
-          lastSeekAtRef.current = performance.now();
+          lastSeekAtRef.current = nowMs;
+          seekStartedAtRef.current = nowMs;
         } catch {
           // ignore if media not yet seekable
         }
@@ -149,7 +175,19 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
       };
 
       const handleSeeked = () => {
+        seekStartedAtRef.current = 0;
         drawBlurredBackdrop();
+        const scrubTarget = latestScrubTargetRef.current;
+        if (scrubTarget !== null) {
+          const prevRequested = lastScrubRequestedTargetRef.current;
+          const userMovedFurther = prevRequested === null || Math.abs(scrubTarget - prevRequested) > 0.2;
+          if (userMovedFurther && Math.abs(video.currentTime - scrubTarget) > 0.2) {
+            performPreviewSeek(video, scrubTarget, performance.now());
+            return;
+          }
+        } else if (wantsPlayingRef.current && !holdLastFrameRef.current && video.paused) {
+          requestPlay(video, false);
+        }
       };
 
       const handlePlaying = () => {
@@ -193,11 +231,103 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
     useImperativeHandle(ref, () => ({
       unlockFromGesture,
 
+      scrubToAudioTime(audioTime: number, isPlaying: boolean) {
+        const video = videoRef.current;
+        if (!video) return;
+
+        ensureMutedInline(video);
+        wantsPlayingRef.current = isPlaying;
+
+        const mapped = audioToMvTime(audioTime, mvDurationRef.current);
+        holdLastFrameRef.current = mapped.holdLastFrame;
+        latestScrubTargetRef.current = mapped.time;
+
+        if (mapped.holdLastFrame && !video.paused) {
+          video.pause();
+        }
+
+        if (video.readyState < 1) {
+          pendingSeekRef.current = mapped.time;
+          if (video.networkState !== HTMLMediaElement.NETWORK_LOADING) {
+            try {
+              video.load();
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
+        // 寻址尚未完成时仅更新最新目标，等 seeked 事件自动追赶，防止连续取消解码/网络请求
+        if (video.seeking) {
+          return;
+        }
+
+        const nowMs = performance.now();
+        if (nowMs - lastScrubSeekAtRef.current >= 140) {
+          performPreviewSeek(video, mapped.time, nowMs);
+        }
+      },
+
+      commitSeekToAudioTime(audioTime: number, isPlaying: boolean) {
+        const video = videoRef.current;
+        if (!video) return;
+
+        ensureMutedInline(video);
+        latestScrubTargetRef.current = null;
+        lastScrubRequestedTargetRef.current = null;
+        wantsPlayingRef.current = isPlaying;
+
+        const mapped = audioToMvTime(audioTime, mvDurationRef.current);
+        holdLastFrameRef.current = mapped.holdLastFrame;
+        if (video.playbackRate !== 1) {
+          video.playbackRate = 1;
+        }
+
+        if (video.readyState < 1) {
+          pendingSeekRef.current = mapped.time;
+          if (video.networkState !== HTMLMediaElement.NETWORK_LOADING) {
+            try {
+              video.load();
+            } catch {
+              // ignore
+            }
+          }
+          if (isPlaying && !mapped.holdLastFrame) {
+            requestPlay(video, false);
+          } else if (!video.paused) {
+            video.pause();
+          }
+          return;
+        }
+
+        pendingSeekRef.current = null;
+        const nowMs = performance.now();
+        try {
+          video.currentTime = mapped.time;
+          lastSeekAtRef.current = nowMs;
+          seekStartedAtRef.current = nowMs;
+        } catch {
+          pendingSeekRef.current = mapped.time;
+        }
+
+        if (isPlaying && !mapped.holdLastFrame) {
+          requestPlay(video, false);
+        } else if (!video.paused) {
+          video.pause();
+        }
+        drawBlurredBackdrop();
+      },
+
       syncToAudioTime(audioTime: number, isPlaying: boolean, forceSeek = false) {
         const video = videoRef.current;
         if (!video) return;
 
         ensureMutedInline(video);
+        if (forceSeek) {
+          latestScrubTargetRef.current = null;
+          lastScrubRequestedTargetRef.current = null;
+        }
         wantsPlayingRef.current = isPlaying;
 
         const mapped = audioToMvTime(audioTime, mvDurationRef.current);
@@ -209,7 +339,10 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           }
           if (video.readyState >= 1) {
             if (!video.seeking && Math.abs(video.currentTime - mapped.time) > 0.1) {
+              const nowMs = performance.now();
               video.currentTime = mapped.time;
+              lastSeekAtRef.current = nowMs;
+              seekStartedAtRef.current = nowMs;
             }
           } else {
             pendingSeekRef.current = mapped.time;
@@ -227,7 +360,10 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           }
           if (video.readyState >= 1) {
             if ((forceSeek || Math.abs(video.currentTime - mapped.time) > 0.04) && (!video.seeking || forceSeek)) {
+              const nowMs = performance.now();
               video.currentTime = mapped.time;
+              lastSeekAtRef.current = nowMs;
+              seekStartedAtRef.current = nowMs;
             }
           } else {
             pendingSeekRef.current = mapped.time;
@@ -250,23 +386,28 @@ export const MvStage = forwardRef<MvStageHandle, MvStageProps>(
           applyPendingSeek(video);
         }
 
-        // 缓冲/寻址期间避免频繁写 currentTime 打断网络分段请求
-        if (video.seeking && !forceSeek) {
+        const nowMs = performance.now();
+        const seekStalled =
+          video.seeking && seekStartedAtRef.current > 0 && nowMs - seekStartedAtRef.current > 1500;
+
+        // 缓冲/寻址期间避免频繁写 currentTime 打断网络分段请求；若 seek 卡死超过 1.5s 则重试恢复
+        if (video.seeking && !forceSeek && !seekStalled) {
           return;
         }
 
         const drift = video.currentTime - mapped.time;
         const absDrift = Math.abs(drift);
-        const nowMs = performance.now();
 
         if (
           forceSeek ||
+          seekStalled ||
           (video.readyState >= 2 && !video.seeking && absDrift > 0.14 && nowMs - lastSeekAtRef.current > 450)
         ) {
           video.playbackRate = 1;
           try {
             video.currentTime = mapped.time;
             lastSeekAtRef.current = nowMs;
+            seekStartedAtRef.current = nowMs;
           } catch {
             pendingSeekRef.current = mapped.time;
           }
